@@ -1,0 +1,7 @@
+node_modules/
+dist/
+dist-electron/
+jam-server/node_modules/
+jam-server/.wrangler/
+.DS_Store
+release/

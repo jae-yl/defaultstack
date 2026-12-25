@@ -1,0 +1,927 @@
+'use strict';
+
+const fs = require('fs');
+const http = require('http');
+const path = require('path');
+const {
+  app,
+  BaseWindow,
+  WebContentsView,
+  components,
+  ipcMain,
+  screen,
+  session,
+  shell,
+} = require('electron');
+const { getTemperatures } = require('./sensors');
+const { createSpotifyController } = require('./spotify');
+const { createJamController } = require('./jam');
+const {
+  DEFAULT_PANEL_RATIOS,
+  loadSettings,
+  saveSettings,
+  resolveWindowBounds,
+  normalizePanelRatios,
+  adjustRatiosFromDivider,
+  computePanelBounds,
+  isDiscordOrigin,
+  shouldGrantDiscordPermission,
+} = require('./settings');
+
+const TEMPS_POLL_MS = 1000;
+const BOUNDS_SAVE_DEBOUNCE_MS = 300;
+const DISCORD_FLUSH_DEBOUNCE_MS = 1000;
+const DISCORD_URL = 'https://discord.com/app';
+const DISCORD_PARTITION = 'persist:discord';
+const RENDERER_PORT = 43822;
+const ALLOWED_DISCORD_PERMISSIONS = new Set([
+  'media',
+  'audioCapture',
+  'videoCapture',
+  'speaker-selection',
+  'mediaKeySystem',
+  'notifications',
+  'clipboard-read',
+  'clipboard-sanitized-write',
+  'fullscreen',
+  'persistent-storage',
+  'storage-access',
+  'top-level-storage-access',
+  'idle-detection',
+  'screen-wake-lock',
+  'window-management',
+  'display-capture',
+  'local-network',
+  'local-network-access',
+  'loopback-network',
+]);
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+};
+
+const DEBUG_DISCORD = process.env.DEBUG_DISCORD === '1';
+
+function configureLinuxAudioEnv() {
+  if (process.platform !== 'linux') return;
+
+  if (!process.env.PULSE_SERVER) {
+    const candidates = [];
+    if (process.env.XDG_RUNTIME_DIR) {
+      candidates.push(path.join(process.env.XDG_RUNTIME_DIR, 'pulse', 'native'));
+    }
+    if (typeof process.getuid === 'function') {
+      candidates.push(`/run/user/${process.getuid()}/pulse/native`);
+    }
+    for (const sock of candidates) {
+      try {
+        if (fs.existsSync(sock)) {
+          process.env.PULSE_SERVER = `unix:${sock}`;
+          break;
+        }
+      } catch {
+        // Ignore unreadable socket paths
+      }
+    }
+  }
+
+  if (DEBUG_DISCORD) {
+    console.log('[audio:linux]', {
+      PULSE_SERVER: process.env.PULSE_SERVER || '(unset)',
+      XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR || '(unset)',
+    });
+  }
+}
+
+app.setName('defaultstack');
+configureLinuxAudioEnv();
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+app.commandLine.appendSwitch('enable-usermedia-screen-capturing');
+if (process.platform === 'linux') {
+  app.commandLine.appendSwitch('enable-features', 'WebRTCPipeWireCapturer');
+  // Keeps Chromium audio manager in-process so it connects to PipeWire/PulseAudio
+  // instead of failing inside the utility sandbox and falling back to raw ALSA.
+  app.commandLine.appendSwitch(
+    'disable-features',
+    'AudioServiceSandbox,AudioServiceOutOfProcess'
+  );
+}
+
+let mainWindow = null;
+let discordView = null;
+let discordSession = null;
+let spotifyView = null;
+let tempsView = null;
+let tempsTimer = null;
+let boundsSaveTimer = null;
+let discordFlushTimer = null;
+let lastNormalBounds = null;
+let panelRatios = [...DEFAULT_PANEL_RATIOS];
+let dragState = null;
+let isPollingTemps = false;
+let latestTemps = null;
+let spotifyController = null;
+let jamController = null;
+let rendererServer = null;
+let rendererBaseUrl = '';
+let isQuitting = false;
+
+function getSettingsPath() {
+  return path.join(app.getPath('userData'), 'settings.json');
+}
+
+function isLocalSpotifyAllowedOrigin(originOrUrl) {
+  if (typeof originOrUrl !== 'string' || !originOrUrl.trim()) return false;
+  try {
+    const parsed = new URL(originOrUrl);
+    if (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
+    ) {
+      return true;
+    }
+    if (parsed.protocol === 'https:') {
+      const host = parsed.hostname.toLowerCase();
+      return (
+        host === 'sdk.scdn.co' ||
+        host.endsWith('.scdn.co') ||
+        host === 'spotify.com' ||
+        host.endsWith('.spotify.com')
+      );
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function configureDefaultSessionPermissions() {
+  const defaultSes = session.defaultSession;
+  if (!defaultSes) return;
+
+  defaultSes.setPermissionCheckHandler(
+    (webContents, permission, requestingOrigin, details) => {
+      if (permission !== 'mediaKeySystem' && permission !== 'media' && permission !== 'audioCapture') {
+        return false;
+      }
+      const candidates = [
+        details && details.securityOrigin,
+        details && details.requestingUrl,
+        details && details.embeddingOrigin,
+        requestingOrigin,
+        webContents && webContents.getURL ? webContents.getURL() : '',
+      ].filter((c) => typeof c === 'string' && c.trim().length > 0);
+      if (candidates.length === 0) return true;
+      return candidates.some(isLocalSpotifyAllowedOrigin);
+    }
+  );
+
+  defaultSes.setPermissionRequestHandler(
+    (webContents, permission, callback, details) => {
+      if (permission !== 'mediaKeySystem' && permission !== 'media' && permission !== 'audioCapture') {
+        callback(false);
+        return;
+      }
+      const candidates = [
+        details && details.securityOrigin,
+        details && details.requestingUrl,
+        webContents && webContents.getURL ? webContents.getURL() : '',
+      ].filter((c) => typeof c === 'string' && c.trim().length > 0);
+      callback(candidates.length === 0 || candidates.some(isLocalSpotifyAllowedOrigin));
+    }
+  );
+}
+
+function startLocalRendererServer() {
+  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  if (devUrl) {
+    rendererBaseUrl = devUrl;
+    return Promise.resolve(devUrl);
+  }
+
+  const distDir = path.resolve(__dirname, '../dist');
+
+  return new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      try {
+        const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+        let relPath = decodeURIComponent(reqUrl.pathname || '/');
+        if (relPath === '/') relPath = '/index.html';
+
+        const candidate = path.resolve(distDir, `.${relPath}`);
+        if (!candidate.startsWith(distDir + path.sep) && candidate !== distDir) {
+          res.writeHead(403);
+          res.end('Forbidden');
+          return;
+        }
+
+        const filePath =
+          fs.existsSync(candidate) && fs.statSync(candidate).isFile()
+            ? candidate
+            : path.join(distDir, 'index.html');
+
+        const ext = path.extname(filePath).toLowerCase();
+        const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+        res.writeHead(200, { 'Content-Type': contentType });
+        fs.createReadStream(filePath).pipe(res);
+      } catch {
+        res.writeHead(500);
+        res.end('Internal server error');
+      }
+    });
+
+    const listenOnPort = (port) => {
+      server.once('error', (err) => {
+        if (port !== 0 && err && err.code === 'EADDRINUSE') {
+          listenOnPort(0);
+          return;
+        }
+        resolve('');
+      });
+      server.listen(port, '127.0.0.1', () => {
+        const addr = server.address();
+        rendererServer = server;
+        rendererBaseUrl = `http://127.0.0.1:${addr.port}/`;
+        resolve(rendererBaseUrl);
+      });
+    };
+
+    listenOnPort(RENDERER_PORT);
+  });
+}
+
+function captureNormalBounds() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (
+    mainWindow.isMaximized() ||
+    mainWindow.isMinimized() ||
+    mainWindow.isFullScreen()
+  ) {
+    return;
+  }
+  lastNormalBounds = mainWindow.getBounds();
+}
+
+function persistWindowState() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const isMaximized = mainWindow.isMaximized();
+  if (!isMaximized && !mainWindow.isMinimized() && !mainWindow.isFullScreen()) {
+    lastNormalBounds = mainWindow.getBounds();
+  }
+  const existing = loadSettings(getSettingsPath());
+  saveSettings(getSettingsPath(), {
+    ...existing,
+    windowBounds: lastNormalBounds || existing.windowBounds,
+    isMaximized,
+    panelRatios: normalizePanelRatios(panelRatios),
+  });
+}
+
+function schedulePersistWindowState() {
+  captureNormalBounds();
+  if (boundsSaveTimer) {
+    clearTimeout(boundsSaveTimer);
+  }
+  boundsSaveTimer = setTimeout(() => {
+    boundsSaveTimer = null;
+    persistWindowState();
+  }, BOUNDS_SAVE_DEBOUNCE_MS);
+}
+
+function loadLocalPanel(view, panel) {
+  if (rendererBaseUrl) {
+    const url = new URL(rendererBaseUrl);
+    url.searchParams.set('panel', panel);
+    view.webContents.loadURL(url.toString());
+  } else {
+    const htmlPath = path.join(__dirname, '../dist/index.html');
+    view.webContents.loadFile(htmlPath, { query: { panel } });
+  }
+}
+
+function renderDiscordErrorPage(errorCode, errorDescription) {
+  const safeDesc = String(errorDescription || 'Unable to load Discord.')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Discord Unavailable</title>
+  <style>
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: #0e1015;
+      color: #f3f4f6;
+      font-family: system-ui, -apple-system, sans-serif;
+      padding: 16px;
+      box-sizing: border-box;
+    }
+    .card {
+      background: #161922;
+      border: 1px solid #252a38;
+      border-radius: 12px;
+      padding: 20px 24px;
+      max-width: 380px;
+      text-align: center;
+    }
+    h2 {
+      margin: 0 0 8px;
+      font-size: 16px;
+      color: #818cf8;
+    }
+    p {
+      margin: 0 0 14px;
+      font-size: 12px;
+      color: #9ca3af;
+      line-height: 1.45;
+    }
+    button {
+      background: #5865f2;
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 8px 16px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover {
+      filter: brightness(1.08);
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Failed to load Discord</h2>
+    <p>${safeDesc} (code ${Number(errorCode)})</p>
+    <button onclick="location.href='${DISCORD_URL}'">Retry</button>
+  </div>
+</body>
+</html>`;
+  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+}
+
+function flushDiscordSession() {
+  if (!discordSession) return;
+  try {
+    discordSession.flushStorageData();
+  } catch {
+    // Non-fatal
+  }
+  try {
+    discordSession.cookies.flushStore().catch(() => {});
+  } catch {
+    // Non-fatal
+  }
+}
+
+function scheduleFlushDiscordSession() {
+  if (discordFlushTimer) {
+    clearTimeout(discordFlushTimer);
+  }
+  discordFlushTimer = setTimeout(() => {
+    discordFlushTimer = null;
+    flushDiscordSession();
+  }, DISCORD_FLUSH_DEBOUNCE_MS);
+}
+
+function configureDiscordSession() {
+  if (discordSession) return discordSession;
+  discordSession = session.fromPartition(DISCORD_PARTITION);
+
+  const cleanUserAgent = discordSession
+    .getUserAgent()
+    .replace(/\s(?:defaultstack|Electron)\/[^\s]+/gi, '');
+  discordSession.setUserAgent(cleanUserAgent);
+
+  discordSession.setPermissionCheckHandler(
+    (webContents, permission, requestingOrigin, details) => {
+      const granted = shouldGrantDiscordPermission({
+        permission,
+        requestingOrigin,
+        details,
+        webContentsUrl: webContents && webContents.getURL ? webContents.getURL() : '',
+        allowedPermissions: ALLOWED_DISCORD_PERMISSIONS,
+      });
+      if (DEBUG_DISCORD) {
+        console.log('[discord:perm-check]', {
+          permission,
+          requestingOrigin,
+          securityOrigin: details && details.securityOrigin,
+          granted,
+        });
+      }
+      return granted;
+    }
+  );
+
+  discordSession.setPermissionRequestHandler(
+    (webContents, permission, callback, details) => {
+      const granted = shouldGrantDiscordPermission({
+        permission,
+        requestingOrigin: '',
+        details,
+        webContentsUrl: webContents && webContents.getURL ? webContents.getURL() : '',
+        allowedPermissions: ALLOWED_DISCORD_PERMISSIONS,
+      });
+      if (DEBUG_DISCORD) {
+        console.log('[discord:perm-request]', {
+          permission,
+          requestingUrl: details && details.requestingUrl,
+          securityOrigin: details && details.securityOrigin,
+          mediaTypes: details && details.mediaTypes,
+          granted,
+        });
+      }
+      callback(granted);
+    }
+  );
+
+  if (typeof discordSession.setDevicePermissionHandler === 'function') {
+    discordSession.setDevicePermissionHandler((details) => {
+      const deviceType = (details && details.deviceType) || '';
+      if (
+        deviceType === 'audioinput' ||
+        deviceType === 'audiooutput' ||
+        deviceType === 'videoinput'
+      ) {
+        return true;
+      }
+      return isDiscordOrigin((details && details.origin) || '');
+    });
+  }
+
+  return discordSession;
+}
+
+function layoutViews() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const { width, height } = mainWindow.getContentBounds();
+  const panels = computePanelBounds(width, height, panelRatios);
+
+  if (discordView) {
+    discordView.setBounds(panels.discord);
+  }
+  if (spotifyView) {
+    spotifyView.setBounds(panels.spotify);
+  }
+  if (tempsView) {
+    tempsView.setBounds(panels.temps);
+  }
+}
+
+function sendToView(view, channel, payload) {
+  if (!view || !view.webContents || view.webContents.isDestroyed()) return;
+  view.webContents.send(channel, payload);
+}
+
+async function pollTempsOnce() {
+  if (isPollingTemps || isQuitting) return;
+  isPollingTemps = true;
+  try {
+    const data = await getTemperatures();
+    latestTemps = data;
+    sendToView(tempsView, 'temps-update', data);
+  } catch {
+    // sensors adapter already handles errors; keep loop alive
+  } finally {
+    isPollingTemps = false;
+  }
+}
+
+function startTempsPolling() {
+  stopTempsPolling();
+  pollTempsOnce();
+  tempsTimer = setInterval(pollTempsOnce, TEMPS_POLL_MS);
+}
+
+function stopTempsPolling() {
+  if (tempsTimer) {
+    clearInterval(tempsTimer);
+    tempsTimer = null;
+  }
+}
+
+function registerIpcHandlers() {
+  ipcMain.handle('temps-get', async () => {
+    if (latestTemps) return latestTemps;
+    latestTemps = await getTemperatures();
+    return latestTemps;
+  });
+
+  ipcMain.on('layout:drag-start', (_event, dividerIndex) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const idx = Number(dividerIndex) === 1 ? 1 : 0;
+    const { height } = mainWindow.getContentBounds();
+    const bounds = computePanelBounds(1, height, panelRatios);
+    dragState = {
+      dividerIndex: idx,
+      startRatios: [...panelRatios],
+      startDividerY: idx === 0 ? bounds.spotify.y : bounds.temps.y,
+      totalHeight: height,
+    };
+  });
+
+  ipcMain.on('layout:drag-delta', (_event, dividerIndex, deltaY) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (!Number.isFinite(deltaY)) return;
+    const idx = Number(dividerIndex) === 1 ? 1 : 0;
+    if (!dragState || dragState.dividerIndex !== idx) {
+      const { height } = mainWindow.getContentBounds();
+      const bounds = computePanelBounds(1, height, panelRatios);
+      dragState = {
+        dividerIndex: idx,
+        startRatios: [...panelRatios],
+        startDividerY: idx === 0 ? bounds.spotify.y : bounds.temps.y,
+        totalHeight: height,
+      };
+    }
+    const targetY = dragState.startDividerY + deltaY;
+    panelRatios = adjustRatiosFromDivider(
+      dragState.startRatios,
+      dragState.dividerIndex,
+      targetY,
+      dragState.totalHeight
+    );
+    layoutViews();
+  });
+
+  ipcMain.on('layout:drag-end', () => {
+    dragState = null;
+    persistWindowState();
+  });
+
+  ipcMain.on('layout:reset', () => {
+    dragState = null;
+    panelRatios = [...DEFAULT_PANEL_RATIOS];
+    layoutViews();
+    persistWindowState();
+  });
+
+  ipcMain.handle('spotify:get-state', () => {
+    return spotifyController ? spotifyController.getState() : null;
+  });
+
+  ipcMain.handle('spotify:launch', () => {
+    return spotifyController ? spotifyController.launch() : null;
+  });
+
+  ipcMain.handle('spotify:connect', (_event, clientId) => {
+    return spotifyController ? spotifyController.connect(clientId) : null;
+  });
+
+  ipcMain.handle('spotify:disconnect', () => {
+    return spotifyController ? spotifyController.disconnect() : null;
+  });
+
+  ipcMain.handle('spotify:get-access-token', () => {
+    return spotifyController
+      ? spotifyController.getAccessToken()
+      : { token: '', error: 'Spotify controller unavailable.' };
+  });
+
+  ipcMain.handle('spotify:register-device', (_event, deviceId) => {
+    return spotifyController
+      ? spotifyController.registerLocalDevice(deviceId)
+      : null;
+  });
+
+  ipcMain.handle('spotify:command', (_event, action, payload) => {
+    return spotifyController ? spotifyController.command(action, payload) : null;
+  });
+
+  ipcMain.handle('spotify:get-playlists', () => {
+    return spotifyController ? spotifyController.getPlaylists() : { playlists: [] };
+  });
+
+  ipcMain.handle('spotify:get-playlist-tracks', (_event, playlistId) => {
+    return spotifyController
+      ? spotifyController.getPlaylistTracks(playlistId)
+      : { tracks: [] };
+  });
+
+  ipcMain.handle('spotify:search', (_event, query) => {
+    return spotifyController
+      ? spotifyController.search(query)
+      : { tracks: [], playlists: [] };
+  });
+
+  ipcMain.handle('spotify:get-queue', () => {
+    return spotifyController
+      ? spotifyController.getQueue()
+      : { currentlyPlaying: null, queue: [] };
+  });
+
+  ipcMain.handle('jam:get-state', () => {
+    return jamController ? jamController.getState() : null;
+  });
+
+  ipcMain.handle('jam:configure', (_event, config) => {
+    return jamController ? jamController.configure(config) : null;
+  });
+
+  ipcMain.handle('jam:join', () => {
+    return jamController ? jamController.join() : null;
+  });
+
+  ipcMain.handle('jam:leave', () => {
+    return jamController ? jamController.leave() : null;
+  });
+
+  ipcMain.handle('jam:action', (_event, action, payload) => {
+    return jamController ? jamController.action(action, payload) : null;
+  });
+}
+
+function createWindow() {
+  const savedSettings = loadSettings(getSettingsPath());
+  panelRatios = normalizePanelRatios(savedSettings.panelRatios);
+  const { bounds, isMaximized } = resolveWindowBounds(
+    savedSettings,
+    screen.getAllDisplays(),
+    screen.getPrimaryDisplay()
+  );
+  lastNormalBounds = { ...bounds };
+  const preloadPath = path.join(__dirname, 'preload.js');
+
+  mainWindow = new BaseWindow({
+    ...bounds,
+    title: 'defaultstack',
+    backgroundColor: '#0e1015',
+    autoHideMenuBar: true,
+    show: true,
+  });
+
+  const ses = configureDiscordSession();
+
+  discordView = new WebContentsView({
+    webPreferences: {
+      session: ses,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  });
+
+  discordView.webContents.setUserAgent(ses.getUserAgent());
+  discordView.webContents.setAudioMuted(false);
+
+  discordView.webContents.on('before-input-event', (_event, input) => {
+    if (input.type !== 'keyDown') return;
+    const isToggleDevTools =
+      input.key === 'F12' ||
+      ((input.control || input.meta) && input.shift && input.key.toLowerCase() === 'i');
+    if (isToggleDevTools) {
+      discordView.webContents.toggleDevTools({ mode: 'detach' });
+    }
+  });
+
+  if (DEBUG_DISCORD) {
+    discordView.webContents.on('console-message', (_event, level, message) => {
+      if (level >= 2) {
+        console.warn(`[discord:console:${level}] ${message}`);
+      }
+    });
+  }
+
+  discordView.webContents.setWindowOpenHandler(({ url }) => {
+    try {
+      const parsed = new URL(url);
+      if (isDiscordOrigin(url)) {
+        return { action: 'allow' };
+      }
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        shell.openExternal(url);
+      }
+    } catch {
+      // ignore invalid URL
+    }
+    return { action: 'deny' };
+  });
+
+  discordView.webContents.on('did-finish-load', scheduleFlushDiscordSession);
+  discordView.webContents.on('did-navigate-in-page', scheduleFlushDiscordSession);
+
+  discordView.webContents.on(
+    'did-fail-load',
+    (_event, errorCode, errorDescription, _validatedURL, isMainFrame) => {
+      if (!isMainFrame || errorCode === -3) return;
+      if (!discordView || discordView.webContents.isDestroyed()) return;
+      discordView.webContents.loadURL(
+        renderDiscordErrorPage(errorCode, errorDescription)
+      );
+    }
+  );
+
+  spotifyView = new WebContentsView({
+    webPreferences: {
+      preload: preloadPath,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      plugins: true,
+      backgroundThrottling: false,
+    },
+  });
+  spotifyView.webContents.setAudioMuted(false);
+
+  tempsView = new WebContentsView({
+    webPreferences: {
+      preload: preloadPath,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+
+  mainWindow.contentView.addChildView(discordView);
+  mainWindow.contentView.addChildView(spotifyView);
+  mainWindow.contentView.addChildView(tempsView);
+
+  if (isMaximized) {
+    mainWindow.maximize();
+  }
+
+  // Ensure all 3 views have non-zero bounds before loading pages
+  layoutViews();
+
+  discordView.webContents.loadURL(DISCORD_URL);
+  loadLocalPanel(spotifyView, 'spotify');
+  loadLocalPanel(tempsView, 'temps');
+
+  spotifyView.webContents.on('did-finish-load', () => {
+    if (spotifyController) {
+      sendToView(spotifyView, 'spotify:state-update', spotifyController.getState());
+    }
+    if (jamController) {
+      sendToView(spotifyView, 'jam:state-update', jamController.getState());
+    }
+  });
+
+  tempsView.webContents.on('did-finish-load', () => {
+    if (latestTemps) {
+      sendToView(tempsView, 'temps-update', latestTemps);
+    }
+  });
+
+  for (const event of [
+    'resize',
+    'maximize',
+    'unmaximize',
+    'enter-full-screen',
+    'leave-full-screen',
+  ]) {
+    mainWindow.on(event, layoutViews);
+  }
+
+  mainWindow.on('move', schedulePersistWindowState);
+  mainWindow.on('resize', schedulePersistWindowState);
+
+  mainWindow.on('close', () => {
+    if (boundsSaveTimer) {
+      clearTimeout(boundsSaveTimer);
+      boundsSaveTimer = null;
+    }
+    if (discordFlushTimer) {
+      clearTimeout(discordFlushTimer);
+      discordFlushTimer = null;
+    }
+    persistWindowState();
+    flushDiscordSession();
+  });
+
+  mainWindow.on('blur', () => {
+    if (dragState) {
+      dragState = null;
+      persistWindowState();
+    }
+  });
+
+  mainWindow.on('closed', () => {
+    stopTempsPolling();
+    if (spotifyController) {
+      spotifyController.stopPolling();
+    }
+    dragState = null;
+    discordView = null;
+    spotifyView = null;
+    tempsView = null;
+    mainWindow = null;
+  });
+
+  startTempsPolling();
+  if (spotifyController) {
+    spotifyController.startPolling();
+  }
+}
+
+app.whenReady().then(async () => {
+  configureDefaultSessionPermissions();
+
+  if (components && typeof components.whenReady === 'function') {
+    try {
+      await components.whenReady();
+      if (DEBUG_DISCORD && typeof components.status === 'function') {
+        console.log('[widevine:status]', components.status());
+      }
+    } catch (err) {
+      console.warn('[widevine] initialization failed:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  await startLocalRendererServer();
+
+  spotifyController = createSpotifyController({
+    onStateChange(state) {
+      sendToView(spotifyView, 'spotify:state-update', state);
+    },
+  });
+  await spotifyController.init();
+
+  jamController = createJamController({
+    spotifyController,
+    loadConfig() {
+      const saved = loadSettings(getSettingsPath());
+      return saved && saved.jamConfig ? saved.jamConfig : null;
+    },
+    saveConfig(jamConfig) {
+      const existing = loadSettings(getSettingsPath());
+      saveSettings(getSettingsPath(), { ...existing, jamConfig });
+    },
+    onStateChange(state) {
+      sendToView(spotifyView, 'jam:state-update', state);
+    },
+  });
+  jamController.init();
+
+  registerIpcHandlers();
+  createWindow();
+
+  app.on('activate', () => {
+    if (BaseWindow.getAllWindows().length === 0) {
+      createWindow();
+    }
+  });
+});
+
+app.on('before-quit', () => {
+  isQuitting = true;
+  if (boundsSaveTimer) {
+    clearTimeout(boundsSaveTimer);
+    boundsSaveTimer = null;
+  }
+  if (discordFlushTimer) {
+    clearTimeout(discordFlushTimer);
+    discordFlushTimer = null;
+  }
+  stopTempsPolling();
+  flushDiscordSession();
+  if (rendererServer) {
+    try {
+      rendererServer.close();
+    } catch {
+      // ignore
+    }
+    rendererServer = null;
+  }
+  if (spotifyController) {
+    spotifyController.destroy();
+  }
+  if (jamController) {
+    jamController.destroy();
+  }
+});
+
+function handleTerminationSignal() {
+  if (isQuitting) return;
+  isQuitting = true;
+  flushDiscordSession();
+  app.quit();
+}
+
+process.on('SIGINT', handleTerminationSignal);
+process.on('SIGTERM', handleTerminationSignal);
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});

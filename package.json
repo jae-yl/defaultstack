@@ -1,0 +1,22 @@
+{
+  "name": "defaultstack",
+  "version": "1.0.0",
+  "main": "dist-electron/main.js",
+  "scripts": {
+    "dev": "GTK_MODULES= vite",
+    "build": "vite build",
+    "start": "GTK_MODULES= electron . --no-sandbox --no-zygote --log-level=3",
+    "start:debug": "GTK_MODULES= DEBUG_DISCORD=1 electron . --no-sandbox --no-zygote",
+    "test": "node --test tests/*.test.js"
+  },
+  "dependencies": {
+    "systeminformation": "^5.23.0",
+    "vue": "^3.5.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.0",
+    "electron": "https://github.com/castlabs/electron-releases#v44.11.6+wvcus",
+    "vite": "^6.0.0",
+    "vite-plugin-electron": "^0.29.0"
+  }
+}
