@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const path = require('node:path');
 const {
   parseSensorsJson,
   parseLhmJson,
@@ -119,6 +120,26 @@ test('parseLhmJson extracts CPU, GPU, and drive temps from LibreHardwareMonitor 
   ]);
 });
 
+function listLinuxHwmonNames() {
+  if (process.platform !== 'linux' || !fs.existsSync('/sys/class/hwmon')) {
+    return new Set();
+  }
+  const names = new Set();
+  try {
+    for (const entry of fs.readdirSync('/sys/class/hwmon')) {
+      const namePath = path.join('/sys/class/hwmon', entry, 'name');
+      try {
+        names.add(fs.readFileSync(namePath, 'utf8').trim().toLowerCase());
+      } catch {
+        // Ignore unreadable hwmon entries
+      }
+    }
+  } catch {
+    // Ignore unreadable hwmon directory
+  }
+  return names;
+}
+
 test('getTemperatures returns valid unified schema and live readings on Linux hwmon', async () => {
   const result = await getTemperatures();
   assert.equal(typeof result, 'object');
@@ -128,15 +149,31 @@ test('getTemperatures returns valid unified schema and live readings on Linux hw
   assert.ok(
     ['sensors', 'hwmon', 'systeminformation', 'lhm', 'unavailable'].includes(result.source)
   );
+  assert.ok(
+    result.cpuTemp === null ||
+      (typeof result.cpuTemp === 'number' && Number.isFinite(result.cpuTemp))
+  );
+  assert.ok(
+    result.gpuTemp === null ||
+      (typeof result.gpuTemp === 'number' && Number.isFinite(result.gpuTemp))
+  );
+  assert.ok(
+    result.memoryTemp === null ||
+      (typeof result.memoryTemp === 'number' && Number.isFinite(result.memoryTemp))
+  );
 
-  if (process.platform === 'linux' && fs.existsSync('/sys/class/hwmon')) {
+  const hwmonNames = listLinuxHwmonNames();
+  const hasCpuSensor = ['k10temp', 'coretemp', 'zenpower', 'cpu_thermal'].some((n) =>
+    hwmonNames.has(n)
+  );
+  const hasGpuSensor = ['amdgpu', 'nouveau', 'radeon'].some((n) => hwmonNames.has(n));
+
+  if (hasCpuSensor) {
     assert.equal(typeof result.cpuTemp, 'number');
     assert.ok(Number.isFinite(result.cpuTemp));
+  }
+  if (hasGpuSensor) {
     assert.equal(typeof result.gpuTemp, 'number');
     assert.ok(Number.isFinite(result.gpuTemp));
-    assert.ok(
-      result.memoryTemp === null ||
-        (typeof result.memoryTemp === 'number' && Number.isFinite(result.memoryTemp))
-    );
   }
 });
