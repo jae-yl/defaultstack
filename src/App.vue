@@ -2,6 +2,7 @@
 import { computed } from 'vue';
 import SpotifyPanel from './components/SpotifyPanel.vue';
 import TempsPanel from './components/TempsPanel.vue';
+import ScreenPicker from './components/ScreenPicker.vue';
 
 const panel = computed(() => {
   const params = new URLSearchParams(window.location.search);
@@ -12,6 +13,7 @@ const panel = computed(() => {
 <template>
   <SpotifyPanel v-if="panel === 'spotify'" />
   <TempsPanel v-else-if="panel === 'temps'" />
+  <ScreenPicker v-else-if="panel === 'screen-picker'" />
   <div v-else class="preview-stack">
     <div class="preview-slot discord-slot">
       <div class="preview-label">Discord Panel Preview (60%)</div>

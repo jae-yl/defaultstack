@@ -6,8 +6,10 @@ const path = require('path');
 const {
   app,
   BaseWindow,
+  BrowserWindow,
   WebContentsView,
   components,
+  desktopCapturer,
   ipcMain,
   screen,
   session,
@@ -162,7 +164,7 @@ let discordFlushTimer = null;
 let discordPeriodicFlushTimer = null;
 let lastNormalBounds = null;
 let panelRatios = [...DEFAULT_PANEL_RATIOS];
-let dragState = null;
+let screenPickerState = null;
 let isPollingTemps = false;
 let latestTemps = null;
 let spotifyController = null;
@@ -503,6 +505,79 @@ function runShutdownCleanup() {
     jamController.destroy();
     jamController = null;
   }
+  closeScreenPicker(null);
+}
+
+function closeScreenPicker(result = null) {
+  if (!screenPickerState) return;
+  const active = screenPickerState;
+  screenPickerState = null;
+  try {
+    if (active.window && !active.window.isDestroyed()) {
+      active.window.close();
+    }
+  } catch {
+    // Non-fatal
+  }
+  try {
+    active.resolve(result);
+  } catch {
+    // Non-fatal
+  }
+}
+
+function openScreenSharePicker(sources, audioRequested) {
+  closeScreenPicker(null);
+  const serializedSources = sources.map((s) => ({
+    id: String(s.id || ''),
+    name: String(s.name || 'Untitled'),
+    thumbnail:
+      s.thumbnail && typeof s.thumbnail.isEmpty === 'function' && !s.thumbnail.isEmpty()
+        ? s.thumbnail.toDataURL()
+        : '',
+    appIcon:
+      s.appIcon && typeof s.appIcon.isEmpty === 'function' && !s.appIcon.isEmpty()
+        ? s.appIcon.toDataURL()
+        : '',
+  }));
+
+  return new Promise((resolve) => {
+    const hasParent = Boolean(mainWindow && !mainWindow.isDestroyed());
+    const pickerWin = new BrowserWindow({
+      parent: hasParent ? mainWindow : undefined,
+      modal: hasParent,
+      width: 720,
+      height: 520,
+      minWidth: 480,
+      minHeight: 360,
+      title: 'Share Your Screen',
+      backgroundColor: '#0e1015',
+      autoHideMenuBar: true,
+      webPreferences: {
+        preload: path.join(__dirname, 'preload.js'),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    });
+
+    screenPickerState = {
+      window: pickerWin,
+      serializedSources,
+      audioRequested: Boolean(audioRequested),
+      resolve,
+    };
+
+    pickerWin.on('closed', () => {
+      if (screenPickerState && screenPickerState.window === pickerWin) {
+        const active = screenPickerState;
+        screenPickerState = null;
+        active.resolve(null);
+      }
+    });
+
+    loadLocalPanel(pickerWin, 'screen-picker');
+  });
 }
 
 function gracefulShutdown() {
@@ -702,6 +777,75 @@ function configureDiscordSession() {
     });
   }
 
+  if (typeof discordSession.setDisplayMediaRequestHandler === 'function') {
+    discordSession.setDisplayMediaRequestHandler(
+      async (request, callback) => {
+        let settled = false;
+        const done = (streams) => {
+          if (settled) return;
+          settled = true;
+          callback(streams);
+        };
+        try {
+          const sources = await desktopCapturer.getSources({
+            types: ['screen', 'window'],
+            thumbnailSize: { width: 320, height: 180 },
+            fetchWindowIcons: true,
+          });
+          const filtered = sources.filter(
+            (s) => s && s.id && s.name !== 'Share Your Screen'
+          );
+          if (filtered.length === 0) {
+            done({});
+            return;
+          }
+          // On Linux Wayland + PipeWire, desktopCapturer.getSources() invokes the
+          // native XDG Desktop Portal picker and returns the single chosen source.
+          const isWayland =
+            process.platform === 'linux' &&
+            Boolean(
+              process.env.WAYLAND_DISPLAY ||
+                process.env.XDG_SESSION_TYPE === 'wayland'
+            );
+          if (isWayland && filtered.length === 1) {
+            done({ video: filtered[0] });
+            return;
+          }
+
+          const choice = await openScreenSharePicker(
+            filtered,
+            Boolean(request && request.audioRequested)
+          );
+          if (!choice || !choice.sourceId) {
+            done({});
+            return;
+          }
+          const selected = filtered.find((s) => s.id === choice.sourceId);
+          if (!selected) {
+            done({});
+            return;
+          }
+          const streams = { video: selected };
+          if (
+            process.platform === 'win32' &&
+            choice.shareAudio &&
+            request &&
+            request.audioRequested
+          ) {
+            streams.audio = 'loopback';
+          }
+          done(streams);
+        } catch (err) {
+          if (DEBUG_DISCORD) {
+            console.warn('[discord:display-media]', err);
+          }
+          done({});
+        }
+      },
+      { useSystemPicker: true }
+    );
+  }
+
   return discordSession;
 }
 
@@ -753,6 +897,20 @@ function stopTempsPolling() {
   }
 }
 
+function applyDividerStep(dividerIndex, deltaY) {
+  if (!mainWindow || mainWindow.isDestroyed()) return panelRatios;
+  if (!Number.isFinite(deltaY) || deltaY === 0) return panelRatios;
+  const idx = Number(dividerIndex) === 1 ? 1 : 0;
+  const { height } = mainWindow.getContentBounds();
+  if (height <= 0) return panelRatios;
+  const bounds = computePanelBounds(1, height, panelRatios);
+  const currentY = idx === 0 ? bounds.spotify.y : bounds.temps.y;
+  const targetY = currentY + deltaY;
+  panelRatios = adjustRatiosFromDivider(panelRatios, idx, targetY, height);
+  layoutViews();
+  return panelRatios;
+}
+
 function registerIpcHandlers() {
   ipcMain.handle('temps-get', async () => {
     if (latestTemps) return latestTemps;
@@ -760,53 +918,49 @@ function registerIpcHandlers() {
     return latestTemps;
   });
 
-  ipcMain.on('layout:drag-start', (_event, dividerIndex) => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    const idx = Number(dividerIndex) === 1 ? 1 : 0;
-    const { height } = mainWindow.getContentBounds();
-    const bounds = computePanelBounds(1, height, panelRatios);
-    dragState = {
-      dividerIndex: idx,
-      startRatios: [...panelRatios],
-      startDividerY: idx === 0 ? bounds.spotify.y : bounds.temps.y,
-      totalHeight: height,
-    };
+  ipcMain.handle('layout:drag-step', (_event, dividerIndex, deltaY) => {
+    return applyDividerStep(dividerIndex, deltaY);
   });
 
-  ipcMain.on('layout:drag-delta', (_event, dividerIndex, deltaY) => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (!Number.isFinite(deltaY)) return;
-    const idx = Number(dividerIndex) === 1 ? 1 : 0;
-    if (!dragState || dragState.dividerIndex !== idx) {
-      const { height } = mainWindow.getContentBounds();
-      const bounds = computePanelBounds(1, height, panelRatios);
-      dragState = {
-        dividerIndex: idx,
-        startRatios: [...panelRatios],
-        startDividerY: idx === 0 ? bounds.spotify.y : bounds.temps.y,
-        totalHeight: height,
-      };
-    }
-    const targetY = dragState.startDividerY + deltaY;
-    panelRatios = adjustRatiosFromDivider(
-      dragState.startRatios,
-      dragState.dividerIndex,
-      targetY,
-      dragState.totalHeight
-    );
-    layoutViews();
+  ipcMain.handle('layout:nudge', (_event, dividerIndex, deltaY) => {
+    const next = applyDividerStep(dividerIndex, deltaY);
+    persistWindowState();
+    return next;
   });
 
   ipcMain.on('layout:drag-end', () => {
-    dragState = null;
     persistWindowState();
   });
 
   ipcMain.on('layout:reset', () => {
-    dragState = null;
     panelRatios = [...DEFAULT_PANEL_RATIOS];
     layoutViews();
     persistWindowState();
+  });
+
+  ipcMain.handle('screen-picker:get-sources', () => {
+    if (!screenPickerState) {
+      return {
+        sources: [],
+        audioRequested: false,
+        supportsSystemAudio: process.platform === 'win32',
+      };
+    }
+    return {
+      sources: screenPickerState.serializedSources,
+      audioRequested: screenPickerState.audioRequested,
+      supportsSystemAudio: process.platform === 'win32',
+    };
+  });
+
+  ipcMain.handle('screen-picker:select', (_event, choice) => {
+    closeScreenPicker(choice);
+    return true;
+  });
+
+  ipcMain.handle('screen-picker:cancel', () => {
+    closeScreenPicker(null);
+    return true;
   });
 
   ipcMain.handle('spotify:get-state', () => {
@@ -1037,19 +1191,12 @@ function createWindow() {
     }
   });
 
-  mainWindow.on('blur', () => {
-    if (dragState) {
-      dragState = null;
-      persistWindowState();
-    }
-  });
-
   mainWindow.on('closed', () => {
     stopTempsPolling();
     if (spotifyController) {
       spotifyController.stopPolling();
     }
-    dragState = null;
+    closeScreenPicker(null);
     discordView = null;
     spotifyView = null;
     tempsView = null;

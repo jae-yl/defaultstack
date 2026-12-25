@@ -50,4 +50,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     onStateUpdate: (callback) =>
       createSubscription('jam:state-update', callback),
   },
+  screenPicker: {
+    getSources: () => ipcRenderer.invoke('screen-picker:get-sources'),
+    select: (choice) => ipcRenderer.invoke('screen-picker:select', choice),
+    cancel: () => ipcRenderer.invoke('screen-picker:cancel'),
+  },
 });

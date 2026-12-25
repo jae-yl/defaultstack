@@ -149,6 +149,7 @@ const gpuMemoryArea = computed(() => buildSparklineArea(gpuMemoryHistory.value))
 const isDragging = ref(false);
 let dragStartClientY = 0;
 let stepInFlight = false;
+let hasPendingDelta = false;
 let pendingDeltaY = 0;
 
 function waitFrame() {
@@ -156,17 +157,21 @@ function waitFrame() {
 }
 
 async function flushDragStep(deltaY) {
+  const sentDeltaY = deltaY;
   stepInFlight = true;
   try {
-    await window.electronAPI?.layout?.dragStep(1, deltaY);
+    await window.electronAPI?.layout?.dragStep(1, sentDeltaY);
     await waitFrame();
   } finally {
     stepInFlight = false;
   }
-  if (isDragging.value && Math.abs(pendingDeltaY) >= 2) {
-    const next = pendingDeltaY;
+  if (isDragging.value && hasPendingDelta) {
+    const remainder = pendingDeltaY - sentDeltaY;
+    hasPendingDelta = false;
     pendingDeltaY = 0;
-    flushDragStep(next);
+    if (Math.abs(remainder) >= 2) {
+      flushDragStep(remainder);
+    }
   }
 }
 
@@ -176,6 +181,7 @@ function onGripPointerDown(event) {
   isDragging.value = true;
   dragStartClientY = event.clientY;
   stepInFlight = false;
+  hasPendingDelta = false;
   pendingDeltaY = 0;
   try {
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -196,6 +202,7 @@ function onWindowPointerMove(event) {
   const deltaY = event.clientY - dragStartClientY;
   if (Math.abs(deltaY) < 2) return;
   if (stepInFlight) {
+    hasPendingDelta = true;
     pendingDeltaY = deltaY;
     return;
   }
@@ -205,6 +212,7 @@ function onWindowPointerMove(event) {
 function onWindowPointerUp() {
   if (!isDragging.value) return;
   isDragging.value = false;
+  hasPendingDelta = false;
   pendingDeltaY = 0;
   window.removeEventListener('pointermove', onWindowPointerMove);
   window.removeEventListener('pointerup', onWindowPointerUp);
