@@ -79,7 +79,6 @@ const jamState = ref({
   config: {
     serverUrl: '',
     roomId: 'main',
-    secret: '',
     displayName: '',
   },
   hasDefaultConfig: false,
@@ -88,7 +87,6 @@ const jamState = ref({
 });
 const showJamSettings = ref(false);
 const jamForm = ref({
-  secret: '',
   displayName: '',
 });
 const jamNowTick = ref(Date.now());
@@ -104,7 +102,6 @@ function applyJamState(next) {
   };
   if (!showJamSettings.value && next.config) {
     jamForm.value = {
-      secret: next.config.secret || '',
       displayName: next.config.displayName || '',
     };
   }
@@ -134,7 +131,6 @@ async function saveJamSettings() {
   const api = window.electronAPI?.jam;
   if (!api) return;
   const next = await api.configure({
-    secret: jamForm.value.secret,
     displayName: jamForm.value.displayName,
   });
   applyJamState(next);
@@ -160,20 +156,60 @@ async function toggleJoinJam() {
   }
 }
 
+function toPlainTrack(track) {
+  if (!track || !track.uri) return null;
+  return {
+    id: String(track.id || ''),
+    uri: String(track.uri || ''),
+    name: String(track.name || 'Unknown Track'),
+    artists: String(track.artists || ''),
+    albumName: String(track.albumName || ''),
+    albumArt: String(track.albumArt || ''),
+    durationMs: Number(track.durationMs || 0),
+  };
+}
+
 async function jamAction(actionName, payload = {}) {
   const api = window.electronAPI?.jam;
-  if (!api) return;
-  const next = await api.action(actionName, payload);
-  applyJamState(next);
+  if (!api) return null;
+  if (
+    sdkPlayer &&
+    typeof sdkPlayer.activateElement === 'function' &&
+    (actionName === 'play' ||
+      actionName === 'toggle' ||
+      actionName === 'play-now' ||
+      actionName === 'queue-add' ||
+      actionName === 'next')
+  ) {
+    try {
+      await sdkPlayer.activateElement();
+    } catch {
+      // Non-fatal
+    }
+  }
+  try {
+    const plainPayload = payload ? JSON.parse(JSON.stringify(payload)) : {};
+    const next = await api.action(actionName, plainPayload);
+    applyJamState(next);
+    return next;
+  } catch (err) {
+    jamState.value = {
+      ...jamState.value,
+      error: err instanceof Error ? err.message : String(err),
+    };
+    return null;
+  }
 }
 
 async function addToJamQueue(track) {
-  if (!track || !track.uri || !jamState.value.connected || !jamState.value.joined) return;
-  await jamAction('queue-add', { track });
-  jamAddedUris.value = { ...jamAddedUris.value, [track.uri]: true };
+  const plain = toPlainTrack(track);
+  if (!plain || !jamState.value.connected || !jamState.value.joined) return;
+  const next = await jamAction('queue-add', { track: plain });
+  if (!next || next.error) return;
+  jamAddedUris.value = { ...jamAddedUris.value, [plain.uri]: true };
   setTimeout(() => {
     const copy = { ...jamAddedUris.value };
-    delete copy[track.uri];
+    delete copy[plain.uri];
     jamAddedUris.value = copy;
   }, 1200);
 }
@@ -666,8 +702,25 @@ function backToPlaylists() {
   tracksForbidden.value = false;
 }
 
-function playPlaylistAll(pl) {
+async function playTrack(track) {
+  if (!track || !track.uri) return;
+  if (jamState.value.connected && jamState.value.joined) {
+    const plain = toPlainTrack(track);
+    if (plain) await jamAction('play-now', { track: plain });
+    return;
+  }
+  sendCommand('play-track', { uri: track.uri });
+}
+
+async function playPlaylistAll(pl) {
   if (!pl) return;
+  if (jamState.value.connected && jamState.value.joined) {
+    if (playlistTracks.value.length > 0) {
+      const plain = toPlainTrack(playlistTracks.value[0]);
+      if (plain) await jamAction('play-now', { track: plain });
+    }
+    return;
+  }
   if (pl.id === '__liked__') {
     const uris = playlistTracks.value.map((t) => t.uri).filter(Boolean);
     if (uris.length > 0) {
@@ -678,8 +731,13 @@ function playPlaylistAll(pl) {
   sendCommand('play-context', { contextUri: pl.uri });
 }
 
-function playTrackFromPlaylist(track) {
+async function playTrackFromPlaylist(track) {
   if (!track || !track.uri) return;
+  if (jamState.value.connected && jamState.value.joined) {
+    const plain = toPlainTrack(track);
+    if (plain) await jamAction('play-now', { track: plain });
+    return;
+  }
   if (selectedPlaylist.value && selectedPlaylist.value.id !== '__liked__') {
     sendCommand('play-context', {
       contextUri: selectedPlaylist.value.uri,
@@ -821,7 +879,32 @@ function onSeekCommit(event) {
 }
 
 function handleTogglePlay() {
-  if (jamState.value.joined) {
+  if (jamState.value.connected && jamState.value.joined) {
+    if (
+      !jamCurrentTrack.value &&
+      jamQueue.value.length === 0 &&
+      playback.value &&
+      (playback.value.trackUri || playback.value.trackId)
+    ) {
+      const plain = toPlainTrack({
+        id: playback.value.trackId,
+        uri:
+          playback.value.trackUri ||
+          (playback.value.trackId ? `spotify:track:${playback.value.trackId}` : ''),
+        name: playback.value.trackName,
+        artists: playback.value.artists,
+        albumName: playback.value.albumName,
+        albumArt: playback.value.albumArt,
+        durationMs: playback.value.durationMs,
+      });
+      if (plain) {
+        jamAction('play-now', {
+          track: plain,
+          positionMs: Math.max(0, Math.round(Number(localProgressMs.value || 0))),
+        });
+        return;
+      }
+    }
     jamAction('toggle');
   } else {
     sendCommand('toggle');
@@ -1200,7 +1283,7 @@ function toggleMute() {
                   <button
                     class="mini-play"
                     title="Play playlist"
-                    @click.stop="sendCommand('play-context', { contextUri: pl.uri })"
+                    @click.stop="jamState.connected && jamState.joined ? openPlaylist(pl) : sendCommand('play-context', { contextUri: pl.uri })"
                   >
                     ▶
                   </button>
@@ -1241,7 +1324,7 @@ function toggleMute() {
                   v-for="track in searchResults.tracks"
                   :key="`st-${track.id}-${track.uri}`"
                   class="list-row"
-                  @click="sendCommand('play-track', { uri: track.uri })"
+                  @click="playTrack(track)"
                 >
                   <img v-if="track.albumArt" :src="track.albumArt" class="row-art" alt="" />
                   <div v-else class="row-art placeholder">♪</div>
@@ -1284,7 +1367,7 @@ function toggleMute() {
                   <button
                     class="mini-play"
                     title="Play playlist"
-                    @click.stop="sendCommand('play-context', { contextUri: pl.uri })"
+                    @click.stop="jamState.connected && jamState.joined ? openPlaylistFromSearch(pl) : sendCommand('play-context', { contextUri: pl.uri })"
                   >
                     ▶
                   </button>
@@ -1336,7 +1419,7 @@ function toggleMute() {
                   :key="`q-${idx}-${track.uri}`"
                   class="list-row"
                   :class="{ 'user-queued': track.userAdded }"
-                  @click="sendCommand('play-track', { uri: track.uri })"
+                  @click="playTrack(track)"
                 >
                   <span class="q-idx mono">{{ idx + 1 }}</span>
                   <div class="row-meta">
@@ -1381,7 +1464,7 @@ function toggleMute() {
               <div class="jam-header-actions">
                 <button
                   class="ghost-btn"
-                  title="Jam server settings"
+                  title="Jam display name & reconnect"
                   @click="showJamSettings = !showJamSettings"
                 >
                   ⚙
@@ -1402,14 +1485,6 @@ function toggleMute() {
             <!-- Inline Jam settings form (single shared room) -->
             <div v-if="showJamSettings" class="jam-config-card">
               <div class="jam-room-label">Room: <span class="mono">defaultstack-jam</span></div>
-              <div class="compact-row">
-                <input
-                  v-model="jamForm.secret"
-                  type="password"
-                  class="text-input mono"
-                  placeholder="Secret (optional)"
-                />
-              </div>
               <div class="compact-row">
                 <input
                   v-model="jamForm.displayName"

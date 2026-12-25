@@ -3,7 +3,6 @@
 // Single shared Jam room hosted on Cloudflare Workers + Durable Objects.
 const JAM_SERVER_URL = 'https://defaultstack-jam.jaelee4578.workers.dev';
 const JAM_ROOM_ID = 'main';
-const DEFAULT_JAM_SECRET = (process.env.JAM_SECRET || '').trim();
 const DEFAULT_JAM_SERVER_URL = JAM_SERVER_URL;
 const DEFAULT_JAM_ROOM = JAM_ROOM_ID;
 
@@ -103,6 +102,38 @@ function computeSyncAction({
   return { type: 'none' };
 }
 
+function buildTrackFromPlayback(playback) {
+  if (!playback || !playback.isPlaying) {
+    return null;
+  }
+  const rawUri = String(playback.trackUri || '').trim();
+  const trackId = String(playback.trackId || '').trim();
+  const uri = rawUri || (trackId ? `spotify:track:${trackId}` : '');
+  if (!uri || !uri.startsWith('spotify:')) {
+    return null;
+  }
+  return {
+    id: trackId,
+    uri,
+    name: String(playback.trackName || 'Unknown Track'),
+    artists: String(playback.artists || ''),
+    albumName: String(playback.albumName || ''),
+    albumArt: String(playback.albumArt || ''),
+    durationMs: Number(playback.durationMs || 0),
+  };
+}
+
+function isRoomEmpty(room) {
+  return (
+    !room ||
+    (!room.currentTrack && (!Array.isArray(room.queue) || room.queue.length === 0))
+  );
+}
+
+function shouldSeedJamOnJoin(room, localPlayback) {
+  return Boolean(isRoomEmpty(room) && buildTrackFromPlayback(localPlayback));
+}
+
 function createJamController({
   spotifyController,
   loadConfig,
@@ -110,9 +141,8 @@ function createJamController({
   onStateChange,
 } = {}) {
   let config = {
-    serverUrl: DEFAULT_JAM_SERVER_URL,
-    roomId: DEFAULT_JAM_ROOM,
-    secret: DEFAULT_JAM_SECRET,
+    serverUrl: JAM_SERVER_URL,
+    roomId: JAM_ROOM_ID,
     displayName: '',
   };
 
@@ -129,6 +159,10 @@ function createJamController({
   let pingTimer = null;
   let driftTimer = null;
   let syncInFlight = false;
+  let pendingForceSync = false;
+  let lastRoomRevision = -1;
+  let pendingJoinSeed = null;
+  let seedingUntilMs = 0;
   let lastSyncDispatchAt = 0;
   let resolvedDisplayName = '';
   let destroyed = false;
@@ -139,14 +173,12 @@ function createJamController({
       config = {
         serverUrl: JAM_SERVER_URL,
         roomId: JAM_ROOM_ID,
-        secret: String((saved && saved.secret) || DEFAULT_JAM_SECRET).trim(),
         displayName: String((saved && saved.displayName) || '').trim(),
       };
     } catch {
       config = {
         serverUrl: JAM_SERVER_URL,
         roomId: JAM_ROOM_ID,
-        secret: DEFAULT_JAM_SECRET,
         displayName: '',
       };
     }
@@ -156,7 +188,6 @@ function createJamController({
     try {
       if (typeof saveConfig === 'function') {
         saveConfig({
-          secret: config.secret,
           displayName: config.displayName,
         });
       }
@@ -247,7 +278,12 @@ function createJamController({
   }
 
   async function syncLocalPlayback(force = false) {
-    if (!joined || !room || !spotifyController || syncInFlight || destroyed) return;
+    if (!joined || !room || !spotifyController || destroyed) return;
+    if (Date.now() < seedingUntilMs && !room.currentTrack) return;
+    if (syncInFlight) {
+      if (force) pendingForceSync = true;
+      return;
+    }
     if (!force && Date.now() - lastSyncDispatchAt < SYNC_COOLDOWN_MS) return;
 
     const spotifyState = spotifyController.getState ? spotifyController.getState() : null;
@@ -279,6 +315,10 @@ function createJamController({
       // Surface Spotify playback errors inside Spotify panel
     } finally {
       syncInFlight = false;
+      if (pendingForceSync && !destroyed && joined) {
+        pendingForceSync = false;
+        syncLocalPlayback(true);
+      }
     }
   }
 
@@ -308,13 +348,16 @@ function createJamController({
     }
     connected = false;
     connecting = false;
+    lastRoomRevision = -1;
+    pendingJoinSeed = null;
+    seedingUntilMs = 0;
   }
 
   function connectSocket() {
     if (destroyed) return;
     closeSocket();
 
-    const wsUrl = normalizeWsUrl(config.serverUrl, config.roomId, config.secret);
+    const wsUrl = normalizeWsUrl(config.serverUrl, config.roomId);
     if (!wsUrl) {
       error = config.serverUrl ? 'Invalid Jam server URL.' : '';
       emitState();
@@ -334,6 +377,7 @@ function createJamController({
         connected = true;
         connecting = false;
         reconnectAttempts = 0;
+        lastRoomRevision = -1;
         error = '';
 
         sendRaw({ type: 'ping', clientSentMs: Date.now() });
@@ -367,15 +411,39 @@ function createJamController({
         }
 
         if (msg.type === 'room-state') {
-          const prevRev = room ? Number(room.revision || 0) : -1;
-          room = msg.room || null;
+          const incomingRoom = msg.room || null;
+          const nextRev = incomingRoom ? Number(incomingRoom.revision || 0) : -1;
+          if (lastRoomRevision >= 0 && nextRev >= 0 && nextRev < lastRoomRevision) {
+            return;
+          }
+
+          const prevRev = lastRoomRevision;
+          lastRoomRevision = nextRev;
+          room = incomingRoom;
           members = Array.isArray(msg.members) ? msg.members : [];
           if (typeof msg.serverMs === 'number' && !clockOffsetMs) {
             clockOffsetMs = Math.round(msg.serverMs - Date.now());
           }
+
+          if (room && room.currentTrack) {
+            seedingUntilMs = 0;
+            pendingJoinSeed = null;
+          } else if (
+            joined &&
+            pendingJoinSeed &&
+            Date.now() < pendingJoinSeed.expiresAt &&
+            isRoomEmpty(room)
+          ) {
+            const seed = pendingJoinSeed;
+            pendingJoinSeed = null;
+            seedingUntilMs = Date.now() + 5000;
+            sendRaw({ type: 'play-now', track: seed.track, positionMs: seed.positionMs });
+            emitState();
+            return;
+          }
+
           emitState();
 
-          const nextRev = room ? Number(room.revision || 0) : -1;
           if (joined && nextRev !== prevRev) {
             syncLocalPlayback(true);
           }
@@ -388,9 +456,10 @@ function createJamController({
         }
       };
 
-      socket.onerror = () => {
+      socket.onerror = (event) => {
         if (ws !== socket || destroyed) return;
-        error = 'Could not reach Jam server.';
+        const detail = event && event.message ? ` (${event.message})` : '';
+        error = `Could not reach Jam server${detail}.`;
         emitState();
       };
 
@@ -425,9 +494,6 @@ function createJamController({
     config = {
       serverUrl: JAM_SERVER_URL,
       roomId: JAM_ROOM_ID,
-      secret: String(
-        nextConfig.secret !== undefined ? nextConfig.secret : config.secret
-      ).trim(),
       displayName: String(
         nextConfig.displayName !== undefined ? nextConfig.displayName : config.displayName
       ).trim(),
@@ -440,8 +506,43 @@ function createJamController({
 
   function join() {
     joined = true;
+    error = '';
     resolveNameFromSpotify();
     sendRaw({ type: 'set-joined', name: getEffectiveName(), joined: true });
+
+    const spotifyState =
+      spotifyController && typeof spotifyController.getState === 'function'
+        ? spotifyController.getState()
+        : null;
+    const localPlayback =
+      spotifyState && spotifyState.connected ? spotifyState.playback : null;
+
+    const seedTrack = buildTrackFromPlayback(localPlayback);
+    const positionMs = Math.max(
+      0,
+      Math.round(Number((localPlayback && localPlayback.progressMs) || 0))
+    );
+
+    if (seedTrack && isRoomEmpty(room)) {
+      pendingJoinSeed = null;
+      seedingUntilMs = Date.now() + 5000;
+      sendRaw({ type: 'play-now', track: seedTrack, positionMs });
+      startDriftLoop();
+      emitState();
+      return getState();
+    }
+
+    if (seedTrack) {
+      pendingJoinSeed = {
+        track: seedTrack,
+        positionMs,
+        expiresAt: Date.now() + 2500,
+      };
+    } else {
+      pendingJoinSeed = null;
+    }
+
+    seedingUntilMs = 0;
     startDriftLoop();
     emitState();
     syncLocalPlayback(true);
@@ -450,6 +551,8 @@ function createJamController({
 
   function leave() {
     joined = false;
+    pendingJoinSeed = null;
+    seedingUntilMs = 0;
     stopDriftLoop();
     sendRaw({ type: 'set-joined', name: getEffectiveName(), joined: false });
     emitState();
@@ -467,6 +570,7 @@ function createJamController({
       emitState();
       return getState();
     }
+    error = '';
     sendRaw({
       type: String(actionName || ''),
       ...(payload && typeof payload === 'object' ? payload : {}),
@@ -493,10 +597,12 @@ function createJamController({
 
 module.exports = {
   DEFAULT_JAM_SERVER_URL,
-  DEFAULT_JAM_SECRET,
   DEFAULT_JAM_ROOM,
   normalizeWsUrl,
   computeTargetPositionMs,
   computeSyncAction,
+  buildTrackFromPlayback,
+  isRoomEmpty,
+  shouldSeedJamOnJoin,
   createJamController,
 };

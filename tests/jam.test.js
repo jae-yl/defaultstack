@@ -8,6 +8,8 @@ const {
   normalizeWsUrl,
   computeTargetPositionMs,
   computeSyncAction,
+  buildTrackFromPlayback,
+  shouldSeedJamOnJoin,
   createJamController,
 } = require('../electron/jam');
 
@@ -267,10 +269,297 @@ test('createJamController rejects actions when connected but not joined', () => 
     assert.equal(sent.length, sentBefore);
 
     controller.join();
-    controller.action('queue-add', { track: trackA });
-    assert.ok(sent.some((m) => m.type === 'queue-add'));
+    const afterJoin = controller.action('queue-add', { track: trackA });
+    assert.equal(afterJoin.error, '');
+    const queueAddMsg = sent.find((m) => m.type === 'queue-add');
+    assert.ok(queueAddMsg);
+    assert.equal(queueAddMsg.track.uri, trackA.uri);
 
     controller.destroy();
+  } finally {
+    globalThis.WebSocket = origWebSocket;
+  }
+});
+
+test('shouldSeedJamOnJoin distinguishes empty Jam from active/paused/queued Jam', () => {
+  const playingLocal = {
+    isPlaying: true,
+    trackId: 't1',
+    trackUri: trackA.uri,
+    trackName: trackA.name,
+    artists: trackA.artists,
+    albumName: trackA.albumName,
+    albumArt: trackA.albumArt,
+    durationMs: trackA.durationMs,
+    progressMs: 12_345,
+  };
+
+  assert.equal(shouldSeedJamOnJoin(null, playingLocal), true);
+  assert.equal(shouldSeedJamOnJoin({ currentTrack: null, queue: [] }, playingLocal), true);
+  assert.equal(
+    shouldSeedJamOnJoin({ currentTrack: trackB, isPlaying: true, queue: [] }, playingLocal),
+    false
+  );
+  assert.equal(
+    shouldSeedJamOnJoin({ currentTrack: trackB, isPlaying: false, queue: [] }, playingLocal),
+    false
+  );
+  assert.equal(
+    shouldSeedJamOnJoin({ currentTrack: null, queue: [trackB] }, playingLocal),
+    false
+  );
+  assert.equal(
+    shouldSeedJamOnJoin({ currentTrack: null, queue: [] }, { ...playingLocal, isPlaying: false }),
+    false
+  );
+  assert.equal(shouldSeedJamOnJoin({ currentTrack: null, queue: [] }, null), false);
+
+  assert.deepEqual(buildTrackFromPlayback(playingLocal), {
+    id: 't1',
+    uri: trackA.uri,
+    name: trackA.name,
+    artists: trackA.artists,
+    albumName: trackA.albumName,
+    albumArt: trackA.albumArt,
+    durationMs: trackA.durationMs,
+  });
+});
+
+test('createJamController.join seeds empty Jam when playing and syncs to existing Jam otherwise', async () => {
+  const origWebSocket = globalThis.WebSocket;
+  let instance = null;
+  const sent = [];
+  const spotifyCommands = [];
+
+  class FakeWebSocket {
+    constructor() {
+      this.readyState = 1;
+      this.onopen = null;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onclose = null;
+      instance = this;
+    }
+    send(data) {
+      sent.push(JSON.parse(data));
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+  globalThis.WebSocket = FakeWebSocket;
+
+  const spotifyController = {
+    getState: () => ({
+      connected: true,
+      playback: {
+        isPlaying: true,
+        trackId: 't1',
+        trackUri: trackA.uri,
+        trackName: trackA.name,
+        artists: trackA.artists,
+        albumName: trackA.albumName,
+        albumArt: trackA.albumArt,
+        durationMs: trackA.durationMs,
+        progressMs: 15_000,
+      },
+    }),
+    async command(action, payload) {
+      spotifyCommands.push({ action, payload });
+    },
+  };
+
+  try {
+    // Case 1: Empty Jam -> seed with local track & do NOT pause local playback
+    const c1 = createJamController({ spotifyController });
+    c1.init();
+    instance.onopen();
+    instance.onmessage({
+      data: JSON.stringify({
+        type: 'room-state',
+        room: { currentTrack: null, isPlaying: false, queue: [], revision: 1 },
+        members: [],
+        serverMs: Date.now(),
+      }),
+    });
+
+    c1.join();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const playNowMsg = sent.find((m) => m.type === 'play-now');
+    assert.ok(playNowMsg, 'expected play-now seed message');
+    assert.equal(playNowMsg.track.uri, trackA.uri);
+    assert.equal(playNowMsg.positionMs, 15_000);
+    assert.equal(
+      spotifyCommands.some((cmd) => cmd.action === 'pause'),
+      false,
+      'should not pause local playback while seeding empty Jam'
+    );
+    c1.destroy();
+
+    // Case 2: Non-empty Jam -> do NOT seed; replace local song with Jam track
+    sent.length = 0;
+    spotifyCommands.length = 0;
+    const now = Date.now();
+    const c2 = createJamController({ spotifyController });
+    c2.init();
+    instance.onopen();
+    instance.onmessage({
+      data: JSON.stringify({
+        type: 'room-state',
+        room: {
+          currentTrack: trackB,
+          isPlaying: true,
+          basePositionMs: 42_000,
+          anchorServerMs: now,
+          queue: [],
+          revision: 2,
+        },
+        members: [],
+        serverMs: now,
+      }),
+    });
+
+    c2.join();
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.equal(sent.some((m) => m.type === 'play-now'), false);
+    const playTrackCmd = spotifyCommands.find((cmd) => cmd.action === 'play-track');
+    assert.ok(playTrackCmd, 'expected play-track sync command');
+    assert.equal(playTrackCmd.payload.uri, trackB.uri);
+    assert.ok(playTrackCmd.payload.positionMs >= 42_000);
+    c2.destroy();
+  } finally {
+    globalThis.WebSocket = origWebSocket;
+  }
+});
+
+test('createJamController handles quick Leave -> Rejoin race and ignores stale room revisions', async () => {
+  const origWebSocket = globalThis.WebSocket;
+  let instance = null;
+  const sent = [];
+  const spotifyCommands = [];
+
+  class FakeWebSocket {
+    constructor() {
+      this.readyState = 1;
+      this.onopen = null;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onclose = null;
+      instance = this;
+    }
+    send(data) {
+      sent.push(JSON.parse(data));
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+  globalThis.WebSocket = FakeWebSocket;
+
+  const spotifyController = {
+    getState: () => ({
+      connected: true,
+      playback: {
+        isPlaying: true,
+        trackId: 't1',
+        trackUri: trackA.uri,
+        trackName: trackA.name,
+        artists: trackA.artists,
+        albumName: trackA.albumName,
+        albumArt: trackA.albumArt,
+        durationMs: trackA.durationMs,
+        progressMs: 22_000,
+      },
+    }),
+    async command(action, payload) {
+      spotifyCommands.push({ action, payload });
+    },
+  };
+
+  try {
+    const c = createJamController({ spotifyController });
+    c.init();
+    instance.onopen();
+    const now = Date.now();
+
+    // Currently in Jam playing Track A at rev 5
+    instance.onmessage({
+      data: JSON.stringify({
+        type: 'room-state',
+        room: {
+          currentTrack: trackA,
+          isPlaying: true,
+          basePositionMs: 22_000,
+          anchorServerMs: now,
+          queue: [],
+          revision: 5,
+        },
+        members: [],
+        serverMs: now,
+      }),
+    });
+
+    c.leave();
+    sent.length = 0;
+    spotifyCommands.length = 0;
+
+    // Immediately rejoin BEFORE rev 6 empty reset arrives
+    c.join();
+    assert.equal(sent.some((m) => m.type === 'play-now'), false);
+
+    // Delayed empty room reset (rev 6) arrives -> must seed Track A, NOT pause
+    instance.onmessage({
+      data: JSON.stringify({
+        type: 'room-state',
+        room: { currentTrack: null, isPlaying: false, queue: [], revision: 6 },
+        members: [],
+        serverMs: now + 50,
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    const seedMsg = sent.find((m) => m.type === 'play-now');
+    assert.ok(seedMsg, 'expected delayed reset to trigger play-now seed');
+    assert.equal(seedMsg.track.uri, trackA.uri);
+    assert.equal(seedMsg.positionMs, 22_000);
+    assert.equal(spotifyCommands.some((cmd) => cmd.action === 'pause'), false);
+
+    // Server confirms rev 7 with Track A active
+    instance.onmessage({
+      data: JSON.stringify({
+        type: 'room-state',
+        room: {
+          currentTrack: trackA,
+          isPlaying: true,
+          basePositionMs: 22_000,
+          anchorServerMs: now + 100,
+          queue: [],
+          revision: 7,
+        },
+        members: [],
+        serverMs: now + 100,
+      }),
+    });
+
+    // Stale out-of-order rev 6 empty room-state arrives -> must be ignored
+    spotifyCommands.length = 0;
+    instance.onmessage({
+      data: JSON.stringify({
+        type: 'room-state',
+        room: { currentTrack: null, isPlaying: false, queue: [], revision: 6 },
+        members: [],
+        serverMs: now + 120,
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.equal(c.getState().room.revision, 7);
+    assert.equal(c.getState().room.currentTrack.uri, trackA.uri);
+    assert.equal(spotifyCommands.some((cmd) => cmd.action === 'pause'), false);
+
+    c.destroy();
   } finally {
     globalThis.WebSocket = origWebSocket;
   }

@@ -1,13 +1,20 @@
 {
   "name": "defaultstack",
   "version": "1.0.0",
+  "description": "Discord, Spotify (with built-in player & Jam), and live hardware temps in one vertical desktop stack.",
+  "author": "defaultstack",
   "main": "dist-electron/main.js",
   "scripts": {
     "dev": "GTK_MODULES= vite",
     "build": "vite build",
     "start": "GTK_MODULES= electron . --no-sandbox --no-zygote --log-level=3",
     "start:debug": "GTK_MODULES= DEBUG_DISCORD=1 electron . --no-sandbox --no-zygote",
-    "test": "node --test tests/*.test.js"
+    "test": "node --test tests/*.test.js",
+    "dist": "vite build && electron-builder",
+    "dist:dir": "vite build && electron-builder --dir",
+    "dist:linux": "vite build && electron-builder --linux",
+    "dist:win": "vite build && electron-builder --win",
+    "dist:mac": "vite build && electron-builder --mac"
   },
   "dependencies": {
     "systeminformation": "^5.23.0",
@@ -16,7 +23,59 @@
   "devDependencies": {
     "@vitejs/plugin-vue": "^5.2.0",
     "electron": "https://github.com/castlabs/electron-releases#v44.11.6+wvcus",
+    "electron-builder": "^26.18.0",
     "vite": "^6.0.0",
     "vite-plugin-electron": "^0.29.0"
+  },
+  "build": {
+    "appId": "com.defaultstack.app",
+    "productName": "defaultstack",
+    "directories": {
+      "output": "release"
+    },
+    "electronVersion": "44.11.6+wvcus",
+    "electronDownload": {
+      "mirror": "https://github.com/castlabs/electron-releases/releases/download/"
+    },
+    "afterPack": "build/afterPack.cjs",
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        },
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "linux": {
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": ["x64"]
+        }
+      ],
+      "category": "Network"
+    },
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": ["arm64", "x64"]
+        }
+      ],
+      "category": "public.app-category.social-networking"
+    }
   }
 }

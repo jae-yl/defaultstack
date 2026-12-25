@@ -31,6 +31,11 @@ const {
 const TEMPS_POLL_MS = 1000;
 const BOUNDS_SAVE_DEBOUNCE_MS = 300;
 const DISCORD_FLUSH_DEBOUNCE_MS = 1000;
+const DISCORD_PERIODIC_FLUSH_MS = 15_000;
+const DISCORD_LOAD_WAIT_MAX_MS = 1200;
+const DISCORD_UNLOAD_WAIT_MAX_MS = 1200;
+const DISCORD_CLOSE_WAIT_MAX_MS = 600;
+const DISCORD_STORAGE_SETTLE_MS = 350;
 const DISCORD_URL = 'https://discord.com/app';
 const DISCORD_PARTITION = 'persist:discord';
 const RENDERER_PORT = 43822;
@@ -105,8 +110,35 @@ function configureLinuxAudioEnv() {
   }
 }
 
+function configureLinuxPasswordStore() {
+  if (process.platform !== 'linux') return;
+  if (app.commandLine.hasSwitch('password-store')) return;
+
+  const inContainer = Boolean(
+    process.env.container ||
+      process.env.CONTAINER_ID ||
+      fs.existsSync('/run/.containerenv') ||
+      fs.existsSync('/.dockerenv')
+  );
+  const missingDbus =
+    !process.env.DBUS_SESSION_BUS_ADDRESS ||
+    !fs.existsSync('/run/dbus/system_bus_socket');
+
+  if (inContainer || missingDbus) {
+    app.commandLine.appendSwitch('password-store', 'basic');
+    if (DEBUG_DISCORD) {
+      console.log('[auth:linux]', {
+        passwordStore: 'basic',
+        inContainer,
+        missingDbus,
+      });
+    }
+  }
+}
+
 app.setName('defaultstack');
 configureLinuxAudioEnv();
+configureLinuxPasswordStore();
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 app.commandLine.appendSwitch('enable-usermedia-screen-capturing');
 if (process.platform === 'linux') {
@@ -127,6 +159,7 @@ let tempsView = null;
 let tempsTimer = null;
 let boundsSaveTimer = null;
 let discordFlushTimer = null;
+let discordPeriodicFlushTimer = null;
 let lastNormalBounds = null;
 let panelRatios = [...DEFAULT_PANEL_RATIOS];
 let dragState = null;
@@ -137,6 +170,10 @@ let jamController = null;
 let rendererServer = null;
 let rendererBaseUrl = '';
 let isQuitting = false;
+let hasFlushedOnQuit = false;
+let isClosingGracefully = false;
+let allowWindowClose = false;
+let shutdownPromise = null;
 
 function getSettingsPath() {
   return path.join(app.getPath('userData'), 'settings.json');
@@ -378,7 +415,45 @@ function renderDiscordErrorPage(errorCode, errorDescription) {
   return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
 }
 
-function flushDiscordSession() {
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function waitForWebContentsEvent(wc, events, timeoutMs) {
+  return new Promise((resolve) => {
+    if (!wc || wc.isDestroyed()) {
+      resolve();
+      return;
+    }
+    let done = false;
+    let timer = null;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      for (const evt of events) {
+        try {
+          wc.removeListener(evt, finish);
+        } catch {
+          // ignore
+        }
+      }
+      resolve();
+    };
+    for (const evt of events) {
+      wc.once(evt, finish);
+    }
+    timer = setTimeout(finish, timeoutMs);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+  });
+}
+
+async function flushDiscordSession({ settleMs = 0 } = {}) {
   if (!discordSession) return;
   try {
     discordSession.flushStorageData();
@@ -386,10 +461,156 @@ function flushDiscordSession() {
     // Non-fatal
   }
   try {
-    discordSession.cookies.flushStore().catch(() => {});
+    await Promise.race([
+      discordSession.cookies.flushStore().catch(() => {}),
+      sleep(1500),
+    ]);
   } catch {
     // Non-fatal
   }
+  if (settleMs > 0) {
+    await sleep(settleMs);
+  }
+}
+
+function runShutdownCleanup() {
+  if (boundsSaveTimer) {
+    clearTimeout(boundsSaveTimer);
+    boundsSaveTimer = null;
+  }
+  if (discordFlushTimer) {
+    clearTimeout(discordFlushTimer);
+    discordFlushTimer = null;
+  }
+  if (discordPeriodicFlushTimer) {
+    clearInterval(discordPeriodicFlushTimer);
+    discordPeriodicFlushTimer = null;
+  }
+  stopTempsPolling();
+  if (rendererServer) {
+    try {
+      rendererServer.close();
+    } catch {
+      // ignore
+    }
+    rendererServer = null;
+  }
+  if (spotifyController) {
+    spotifyController.destroy();
+    spotifyController = null;
+  }
+  if (jamController) {
+    jamController.destroy();
+    jamController = null;
+  }
+}
+
+function gracefulShutdown() {
+  if (shutdownPromise) return shutdownPromise;
+  isClosingGracefully = true;
+  isQuitting = true;
+
+  shutdownPromise = (async () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      persistWindowState();
+      try {
+        mainWindow.hide();
+      } catch {
+        // ignore
+      }
+    }
+
+    runShutdownCleanup();
+
+    const wc =
+      discordView && discordView.webContents && !discordView.webContents.isDestroyed()
+        ? discordView.webContents
+        : null;
+
+    if (wc) {
+      try {
+        if (wc.isLoading()) {
+          await waitForWebContentsEvent(
+            wc,
+            ['did-stop-loading', 'destroyed'],
+            DISCORD_LOAD_WAIT_MAX_MS
+          );
+        }
+      } catch {
+        // Non-fatal
+      }
+
+      // Navigate to about:blank first so Discord's beforeunload/pagehide handlers
+      // run and write `token` / `tokens` back into localStorage.
+      if (!wc.isDestroyed()) {
+        const allowUnload = (event) => {
+          event.preventDefault();
+        };
+        wc.on('will-prevent-unload', allowUnload);
+        const unloadedPromise = waitForWebContentsEvent(
+          wc,
+          ['did-finish-load', 'destroyed'],
+          DISCORD_UNLOAD_WAIT_MAX_MS
+        );
+        try {
+          const loadResult = wc.loadURL('about:blank');
+          if (loadResult && typeof loadResult.catch === 'function') {
+            loadResult.catch(() => {});
+          }
+        } catch {
+          // Non-fatal
+        }
+        await unloadedPromise;
+        if (!wc.isDestroyed()) {
+          try {
+            wc.removeListener('will-prevent-unload', allowUnload);
+          } catch {
+            // Non-fatal
+          }
+        }
+      }
+
+      await flushDiscordSession();
+
+      try {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.contentView.removeChildView(discordView);
+        }
+      } catch {
+        // Non-fatal
+      }
+
+      if (!wc.isDestroyed()) {
+        const closedPromise = waitForWebContentsEvent(
+          wc,
+          ['destroyed'],
+          DISCORD_CLOSE_WAIT_MAX_MS
+        );
+        try {
+          wc.close({ waitForBeforeUnload: true });
+        } catch {
+          // Non-fatal
+        }
+        await closedPromise;
+      }
+    }
+
+    await flushDiscordSession({ settleMs: DISCORD_STORAGE_SETTLE_MS });
+
+    hasFlushedOnQuit = true;
+    allowWindowClose = true;
+
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      try {
+        mainWindow.destroy();
+      } catch {
+        // ignore
+      }
+    }
+    app.quit();
+  })();
+
+  return shutdownPromise;
 }
 
 function scheduleFlushDiscordSession() {
@@ -410,6 +631,19 @@ function configureDiscordSession() {
     .getUserAgent()
     .replace(/\s(?:defaultstack|Electron)\/[^\s]+/gi, '');
   discordSession.setUserAgent(cleanUserAgent);
+
+  discordSession.cookies.on('changed', () => {
+    scheduleFlushDiscordSession();
+  });
+
+  if (!discordPeriodicFlushTimer) {
+    discordPeriodicFlushTimer = setInterval(() => {
+      flushDiscordSession();
+    }, DISCORD_PERIODIC_FLUSH_MS);
+    if (typeof discordPeriodicFlushTimer.unref === 'function') {
+      discordPeriodicFlushTimer.unref();
+    }
+  }
 
   discordSession.setPermissionCheckHandler(
     (webContents, permission, requestingOrigin, details) => {
@@ -723,7 +957,7 @@ function createWindow() {
   discordView.webContents.on(
     'did-fail-load',
     (_event, errorCode, errorDescription, _validatedURL, isMainFrame) => {
-      if (!isMainFrame || errorCode === -3) return;
+      if (isClosingGracefully || !isMainFrame || errorCode === -3) return;
       if (!discordView || discordView.webContents.isDestroyed()) return;
       discordView.webContents.loadURL(
         renderDiscordErrorPage(errorCode, errorDescription)
@@ -795,17 +1029,12 @@ function createWindow() {
   mainWindow.on('move', schedulePersistWindowState);
   mainWindow.on('resize', schedulePersistWindowState);
 
-  mainWindow.on('close', () => {
-    if (boundsSaveTimer) {
-      clearTimeout(boundsSaveTimer);
-      boundsSaveTimer = null;
+  mainWindow.on('close', (event) => {
+    if (!allowWindowClose) {
+      event.preventDefault();
+      gracefulShutdown();
+      return;
     }
-    if (discordFlushTimer) {
-      clearTimeout(discordFlushTimer);
-      discordFlushTimer = null;
-    }
-    persistWindowState();
-    flushDiscordSession();
   });
 
   mainWindow.on('blur', () => {
@@ -882,45 +1111,32 @@ app.whenReady().then(async () => {
   });
 });
 
-app.on('before-quit', () => {
-  isQuitting = true;
-  if (boundsSaveTimer) {
-    clearTimeout(boundsSaveTimer);
-    boundsSaveTimer = null;
+app.on('before-quit', (event) => {
+  if (!hasFlushedOnQuit) {
+    event.preventDefault();
+    gracefulShutdown();
+    return;
   }
-  if (discordFlushTimer) {
-    clearTimeout(discordFlushTimer);
-    discordFlushTimer = null;
-  }
-  stopTempsPolling();
-  flushDiscordSession();
-  if (rendererServer) {
-    try {
-      rendererServer.close();
-    } catch {
-      // ignore
-    }
-    rendererServer = null;
-  }
-  if (spotifyController) {
-    spotifyController.destroy();
-  }
-  if (jamController) {
-    jamController.destroy();
-  }
+  runShutdownCleanup();
 });
 
 function handleTerminationSignal() {
-  if (isQuitting) return;
-  isQuitting = true;
-  flushDiscordSession();
-  app.quit();
+  const forceExitTimer = setTimeout(() => {
+    process.exit(0);
+  }, 4000);
+  if (typeof forceExitTimer.unref === 'function') {
+    forceExitTimer.unref();
+  }
+  gracefulShutdown();
 }
 
 process.on('SIGINT', handleTerminationSignal);
 process.on('SIGTERM', handleTerminationSignal);
 
 app.on('window-all-closed', () => {
+  if (isClosingGracefully && !hasFlushedOnQuit) {
+    return;
+  }
   if (process.platform !== 'darwin') {
     app.quit();
   }

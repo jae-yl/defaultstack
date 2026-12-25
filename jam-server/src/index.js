@@ -303,23 +303,12 @@ export class JamRoom extends DurableObject {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    const isLocalHost =
-      url.hostname === '127.0.0.1' || url.hostname === 'localhost';
 
     if (url.pathname === '/health') {
       return Response.json({ ok: true });
     }
     if (url.pathname !== '/' && url.pathname !== '/room/main') {
       return new Response('Not Found', { status: 404 });
-    }
-
-    const token = url.searchParams.get('token') || '';
-    if (env.JAM_SECRET) {
-      if (token !== env.JAM_SECRET) {
-        return new Response('Unauthorized', { status: 401 });
-      }
-    } else if (!isLocalHost) {
-      return new Response('Server missing JAM_SECRET', { status: 401 });
     }
 
     const id = env.JAM_ROOMS.idFromName(ROOM_ID);
