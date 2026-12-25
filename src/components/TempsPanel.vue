@@ -74,9 +74,6 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
-  window.removeEventListener('pointermove', onWindowPointerMove);
-  window.removeEventListener('pointerup', onWindowPointerUp);
-  window.removeEventListener('pointercancel', onWindowPointerUp);
   if (typeof unsubscribe === 'function') {
     unsubscribe();
     unsubscribe = null;
@@ -145,89 +142,6 @@ const gpuArea = computed(() => buildSparklineArea(gpuHistory.value));
 const gpuMemoryPoints = computed(() => buildSparklinePoints(gpuMemoryHistory.value));
 const gpuMemoryArea = computed(() => buildSparklineArea(gpuMemoryHistory.value));
 
-// Draggable panel resize handle (divider 1: Spotify <-> Temps)
-const isDragging = ref(false);
-let dragStartClientY = 0;
-let stepInFlight = false;
-let hasPendingDelta = false;
-let pendingDeltaY = 0;
-
-function waitFrame() {
-  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
-}
-
-async function flushDragStep(deltaY) {
-  const sentDeltaY = deltaY;
-  stepInFlight = true;
-  try {
-    await window.electronAPI?.layout?.dragStep(1, sentDeltaY);
-    await waitFrame();
-  } finally {
-    stepInFlight = false;
-  }
-  if (isDragging.value && hasPendingDelta) {
-    const remainder = pendingDeltaY - sentDeltaY;
-    hasPendingDelta = false;
-    pendingDeltaY = 0;
-    if (Math.abs(remainder) >= 2) {
-      flushDragStep(remainder);
-    }
-  }
-}
-
-function onGripPointerDown(event) {
-  if (event.button !== 0) return;
-  event.preventDefault();
-  isDragging.value = true;
-  dragStartClientY = event.clientY;
-  stepInFlight = false;
-  hasPendingDelta = false;
-  pendingDeltaY = 0;
-  try {
-    event.currentTarget.setPointerCapture(event.pointerId);
-  } catch {
-    // Non-fatal on Wayland subsurfaces
-  }
-  window.addEventListener('pointermove', onWindowPointerMove);
-  window.addEventListener('pointerup', onWindowPointerUp);
-  window.addEventListener('pointercancel', onWindowPointerUp);
-}
-
-function onWindowPointerMove(event) {
-  if (!isDragging.value) return;
-  if (event.buttons === 0) {
-    onWindowPointerUp();
-    return;
-  }
-  const deltaY = event.clientY - dragStartClientY;
-  if (Math.abs(deltaY) < 2) return;
-  if (stepInFlight) {
-    hasPendingDelta = true;
-    pendingDeltaY = deltaY;
-    return;
-  }
-  flushDragStep(deltaY);
-}
-
-function onWindowPointerUp() {
-  if (!isDragging.value) return;
-  isDragging.value = false;
-  hasPendingDelta = false;
-  pendingDeltaY = 0;
-  window.removeEventListener('pointermove', onWindowPointerMove);
-  window.removeEventListener('pointerup', onWindowPointerUp);
-  window.removeEventListener('pointercancel', onWindowPointerUp);
-  window.electronAPI?.layout?.dragEnd();
-}
-
-function nudgePanel(deltaY) {
-  window.electronAPI?.layout?.nudge(1, deltaY);
-}
-
-function onGripDoubleClick() {
-  window.electronAPI?.layout?.reset();
-}
-
 const otherExtras = computed(() =>
   temps.value.extras.filter((e) => e && !isGpuMemoryExtra(e))
 );
@@ -255,33 +169,6 @@ function categoryDotClass(category) {
 
 <template>
   <div class="temps-panel">
-    <div
-      class="panel-grip"
-      :class="{ dragging: isDragging }"
-      title="Drag to resize · Double-click to reset"
-      @pointerdown="onGripPointerDown"
-      @dblclick="onGripDoubleClick"
-    >
-      <span class="grip-pill"></span>
-      <div class="grip-nudges">
-        <button
-          class="nudge-btn"
-          title="Move divider up"
-          @pointerdown.stop
-          @click.stop="nudgePanel(-60)"
-        >
-          ▲
-        </button>
-        <button
-          class="nudge-btn"
-          title="Move divider down"
-          @pointerdown.stop
-          @click.stop="nudgePanel(60)"
-        >
-          ▼
-        </button>
-      </div>
-    </div>
     <header class="panel-header">
       <div class="header-left">
         <span class="status-dot" :class="{ live: isLive }"></span>
@@ -435,77 +322,9 @@ function categoryDotClass(category) {
   flex-direction: column;
   height: 100%;
   background: var(--bg);
-  padding: 17px 12px 8px;
+  padding: 8px 12px 8px;
   gap: 7px;
-  border-top: 1px solid var(--border);
   overflow: hidden;
-}
-
-.panel-grip {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 14px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: ns-resize;
-  z-index: 20;
-  touch-action: none;
-  user-select: none;
-  transition: background 0.15s;
-}
-
-.panel-grip:hover,
-.panel-grip.dragging {
-  background: rgba(255, 255, 255, 0.05);
-}
-
-.grip-nudges {
-  position: absolute;
-  right: 8px;
-  top: 50%;
-  transform: translateY(-50%);
-  display: flex;
-  gap: 2px;
-  opacity: 0;
-  transition: opacity 0.15s;
-}
-
-.panel-grip:hover .grip-nudges,
-.panel-grip.dragging .grip-nudges {
-  opacity: 1;
-}
-
-.nudge-btn {
-  border: none;
-  background: transparent;
-  color: var(--text-dim);
-  font-size: 8px;
-  line-height: 1;
-  padding: 2px 4px;
-  border-radius: 4px;
-  cursor: pointer;
-}
-
-.nudge-btn:hover {
-  background: rgba(255, 255, 255, 0.1);
-  color: var(--text);
-}
-
-.grip-pill {
-  width: 44px;
-  height: 3px;
-  border-radius: 999px;
-  background: #333b4f;
-  transition: background 0.15s, width 0.15s;
-}
-
-.panel-grip:hover .grip-pill,
-.panel-grip.dragging .grip-pill {
-  background: var(--green);
-  width: 64px;
 }
 
 .panel-header {

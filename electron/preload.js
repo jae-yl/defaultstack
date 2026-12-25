@@ -15,11 +15,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onTempsUpdate: (callback) => createSubscription('temps-update', callback),
   getTemps: () => ipcRenderer.invoke('temps-get'),
   layout: {
-    dragStep: (dividerIndex, deltaY) =>
-      ipcRenderer.invoke('layout:drag-step', dividerIndex, deltaY),
+    getDividers: () => ipcRenderer.invoke('layout:get-dividers'),
+    onDividersUpdate: (callback) =>
+      createSubscription('layout:dividers-update', callback),
+    dragStart: () => ipcRenderer.send('layout:drag-start'),
+    setDivider: (dividerIndex, targetY) =>
+      ipcRenderer.send('layout:set-divider', dividerIndex, targetY),
+    dragEnd: () => ipcRenderer.send('layout:drag-end'),
     nudge: (dividerIndex, deltaY) =>
       ipcRenderer.invoke('layout:nudge', dividerIndex, deltaY),
-    dragEnd: () => ipcRenderer.send('layout:drag-end'),
     reset: () => ipcRenderer.send('layout:reset'),
   },
   spotify: {

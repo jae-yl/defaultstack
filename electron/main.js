@@ -41,6 +41,7 @@ const DISCORD_STORAGE_SETTLE_MS = 350;
 const DISCORD_URL = 'https://discord.com/app';
 const DISCORD_PARTITION = 'persist:discord';
 const RENDERER_PORT = 43822;
+const DIVIDER_HEIGHT = 10;
 const ALLOWED_DISCORD_PERMISSIONS = new Set([
   'media',
   'audioCapture',
@@ -144,6 +145,7 @@ configureLinuxPasswordStore();
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 app.commandLine.appendSwitch('enable-usermedia-screen-capturing');
 if (process.platform === 'linux') {
+  app.commandLine.appendSwitch('ozone-platform-hint', 'auto');
   app.commandLine.appendSwitch('enable-features', 'WebRTCPipeWireCapturer');
   // Keeps Chromium audio manager in-process so it connects to PipeWire/PulseAudio
   // instead of failing inside the utility sandbox and falling back to raw ALSA.
@@ -154,10 +156,12 @@ if (process.platform === 'linux') {
 }
 
 let mainWindow = null;
+let chromeView = null;
 let discordView = null;
 let discordSession = null;
 let spotifyView = null;
 let tempsView = null;
+let isDraggingDivider = false;
 let tempsTimer = null;
 let boundsSaveTimer = null;
 let discordFlushTimer = null;
@@ -787,6 +791,19 @@ function configureDiscordSession() {
           callback(streams);
         };
         try {
+          const isWayland =
+            process.platform === 'linux' &&
+            Boolean(
+              process.env.WAYLAND_DISPLAY ||
+                process.env.XDG_SESSION_TYPE === 'wayland'
+            );
+          if (isWayland) {
+            // Route Wayland display capture directly through Chromium's PipeWire /
+            // XDG Desktop Portal picker instead of XWayland's black-screen X11 capture.
+            done({ video: { id: 'screen:0:0', name: 'Entire Screen' } });
+            return;
+          }
+
           const sources = await desktopCapturer.getSources({
             types: ['screen', 'window'],
             thumbnailSize: { width: 320, height: 180 },
@@ -797,18 +814,6 @@ function configureDiscordSession() {
           );
           if (filtered.length === 0) {
             done({});
-            return;
-          }
-          // On Linux Wayland + PipeWire, desktopCapturer.getSources() invokes the
-          // native XDG Desktop Portal picker and returns the single chosen source.
-          const isWayland =
-            process.platform === 'linux' &&
-            Boolean(
-              process.env.WAYLAND_DISPLAY ||
-                process.env.XDG_SESSION_TYPE === 'wayland'
-            );
-          if (isWayland && filtered.length === 1) {
-            done({ video: filtered[0] });
             return;
           }
 
@@ -849,19 +854,63 @@ function configureDiscordSession() {
   return discordSession;
 }
 
+function getDividerSnapshot() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    return { divider0Y: 0, divider1Y: 0, dividerHeight: DIVIDER_HEIGHT };
+  }
+  const { width, height } = mainWindow.getContentBounds();
+  const panels = computePanelBounds(width, height, panelRatios);
+  return {
+    divider0Y: panels.spotify.y,
+    divider1Y: panels.temps.y,
+    dividerHeight: DIVIDER_HEIGHT,
+  };
+}
+
+function setChromeOnTop(onTop) {
+  if (!mainWindow || mainWindow.isDestroyed() || !chromeView) return;
+  try {
+    if (onTop) {
+      mainWindow.contentView.addChildView(chromeView);
+    } else {
+      mainWindow.contentView.addChildView(chromeView, 0);
+    }
+  } catch {
+    // Ignore view reordering failures during shutdown
+  }
+}
+
 function layoutViews() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const { width, height } = mainWindow.getContentBounds();
   const panels = computePanelBounds(width, height, panelRatios);
 
+  if (chromeView) {
+    chromeView.setBounds({ x: 0, y: 0, width, height });
+    sendToView(chromeView, 'layout:dividers-update', {
+      divider0Y: panels.spotify.y,
+      divider1Y: panels.temps.y,
+      dividerHeight: DIVIDER_HEIGHT,
+    });
+  }
   if (discordView) {
     discordView.setBounds(panels.discord);
   }
   if (spotifyView) {
-    spotifyView.setBounds(panels.spotify);
+    spotifyView.setBounds({
+      x: 0,
+      y: panels.spotify.y + DIVIDER_HEIGHT,
+      width,
+      height: Math.max(0, panels.spotify.height - DIVIDER_HEIGHT),
+    });
   }
   if (tempsView) {
-    tempsView.setBounds(panels.temps);
+    tempsView.setBounds({
+      x: 0,
+      y: panels.temps.y + DIVIDER_HEIGHT,
+      width,
+      height: Math.max(0, panels.temps.height - DIVIDER_HEIGHT),
+    });
   }
 }
 
@@ -918,8 +967,23 @@ function registerIpcHandlers() {
     return latestTemps;
   });
 
-  ipcMain.handle('layout:drag-step', (_event, dividerIndex, deltaY) => {
-    return applyDividerStep(dividerIndex, deltaY);
+  ipcMain.handle('layout:get-dividers', () => {
+    return getDividerSnapshot();
+  });
+
+  ipcMain.on('layout:drag-start', () => {
+    isDraggingDivider = true;
+    setChromeOnTop(true);
+  });
+
+  ipcMain.on('layout:set-divider', (_event, dividerIndex, targetY) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (!Number.isFinite(targetY)) return;
+    const idx = Number(dividerIndex) === 1 ? 1 : 0;
+    const { height } = mainWindow.getContentBounds();
+    if (height <= 0) return;
+    panelRatios = adjustRatiosFromDivider(panelRatios, idx, targetY, height);
+    layoutViews();
   });
 
   ipcMain.handle('layout:nudge', (_event, dividerIndex, deltaY) => {
@@ -929,6 +993,8 @@ function registerIpcHandlers() {
   });
 
   ipcMain.on('layout:drag-end', () => {
+    isDraggingDivider = false;
+    setChromeOnTop(false);
     persistWindowState();
   });
 
@@ -1140,6 +1206,17 @@ function createWindow() {
     },
   });
 
+  chromeView = new WebContentsView({
+    webPreferences: {
+      preload: preloadPath,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  chromeView.setBackgroundColor('#00000000');
+
+  mainWindow.contentView.addChildView(chromeView);
   mainWindow.contentView.addChildView(discordView);
   mainWindow.contentView.addChildView(spotifyView);
   mainWindow.contentView.addChildView(tempsView);
@@ -1148,12 +1225,17 @@ function createWindow() {
     mainWindow.maximize();
   }
 
-  // Ensure all 3 views have non-zero bounds before loading pages
+  // Ensure all views have non-zero bounds before loading pages
   layoutViews();
 
+  loadLocalPanel(chromeView, 'chrome');
   discordView.webContents.loadURL(DISCORD_URL);
   loadLocalPanel(spotifyView, 'spotify');
   loadLocalPanel(tempsView, 'temps');
+
+  chromeView.webContents.on('did-finish-load', () => {
+    sendToView(chromeView, 'layout:dividers-update', getDividerSnapshot());
+  });
 
   spotifyView.webContents.on('did-finish-load', () => {
     if (spotifyController) {
@@ -1191,12 +1273,22 @@ function createWindow() {
     }
   });
 
+  mainWindow.on('blur', () => {
+    if (isDraggingDivider) {
+      isDraggingDivider = false;
+      setChromeOnTop(false);
+      persistWindowState();
+    }
+  });
+
   mainWindow.on('closed', () => {
     stopTempsPolling();
     if (spotifyController) {
       spotifyController.stopPolling();
     }
     closeScreenPicker(null);
+    isDraggingDivider = false;
+    chromeView = null;
     discordView = null;
     spotifyView = null;
     tempsView = null;

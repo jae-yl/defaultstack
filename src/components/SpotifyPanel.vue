@@ -214,89 +214,6 @@ async function addToJamQueue(track) {
   }, 1200);
 }
 
-// Wayland-safe draggable panel resize handle (divider 0: Discord <-> Spotify)
-const isDragging = ref(false);
-let dragStartClientY = 0;
-let stepInFlight = false;
-let hasPendingDelta = false;
-let pendingDeltaY = 0;
-
-function waitFrame() {
-  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
-}
-
-async function flushDragStep(deltaY) {
-  const sentDeltaY = deltaY;
-  stepInFlight = true;
-  try {
-    await window.electronAPI?.layout?.dragStep(0, sentDeltaY);
-    await waitFrame();
-  } finally {
-    stepInFlight = false;
-  }
-  if (isDragging.value && hasPendingDelta) {
-    const remainder = pendingDeltaY - sentDeltaY;
-    hasPendingDelta = false;
-    pendingDeltaY = 0;
-    if (Math.abs(remainder) >= 2) {
-      flushDragStep(remainder);
-    }
-  }
-}
-
-function onGripPointerDown(event) {
-  if (event.button !== 0) return;
-  event.preventDefault();
-  isDragging.value = true;
-  dragStartClientY = event.clientY;
-  stepInFlight = false;
-  hasPendingDelta = false;
-  pendingDeltaY = 0;
-  try {
-    event.currentTarget.setPointerCapture(event.pointerId);
-  } catch {
-    // Non-fatal on Wayland subsurfaces
-  }
-  window.addEventListener('pointermove', onWindowPointerMove);
-  window.addEventListener('pointerup', onWindowPointerUp);
-  window.addEventListener('pointercancel', onWindowPointerUp);
-}
-
-function onWindowPointerMove(event) {
-  if (!isDragging.value) return;
-  if (event.buttons === 0) {
-    onWindowPointerUp();
-    return;
-  }
-  const deltaY = event.clientY - dragStartClientY;
-  if (Math.abs(deltaY) < 2) return;
-  if (stepInFlight) {
-    hasPendingDelta = true;
-    pendingDeltaY = deltaY;
-    return;
-  }
-  flushDragStep(deltaY);
-}
-
-function onWindowPointerUp() {
-  if (!isDragging.value) return;
-  isDragging.value = false;
-  hasPendingDelta = false;
-  pendingDeltaY = 0;
-  window.removeEventListener('pointermove', onWindowPointerMove);
-  window.removeEventListener('pointerup', onWindowPointerUp);
-  window.removeEventListener('pointercancel', onWindowPointerUp);
-  window.electronAPI?.layout?.dragEnd();
-}
-
-function nudgePanel(deltaY) {
-  window.electronAPI?.layout?.nudge(0, deltaY);
-}
-
-function onGripDoubleClick() {
-  window.electronAPI?.layout?.reset();
-}
-
 const playback = computed(() => state.value.playback);
 const hasTrack = computed(() => Boolean(playback.value && playback.value.trackName));
 const hasMultipleDevices = computed(() => state.value.devices.length > 1);
@@ -579,9 +496,6 @@ onUnmounted(() => {
     clearTimeout(searchTimer);
     searchTimer = null;
   }
-  window.removeEventListener('pointermove', onWindowPointerMove);
-  window.removeEventListener('pointerup', onWindowPointerUp);
-  window.removeEventListener('pointercancel', onWindowPointerUp);
   destroySdkPlayer();
 });
 
@@ -976,34 +890,6 @@ function toggleMute() {
 
 <template>
   <div class="spotify-panel">
-    <div
-      class="panel-grip"
-      :class="{ dragging: isDragging }"
-      title="Drag to resize · Double-click to reset"
-      @pointerdown="onGripPointerDown"
-      @dblclick="onGripDoubleClick"
-    >
-      <span class="grip-pill"></span>
-      <div class="grip-nudges">
-        <button
-          class="nudge-btn"
-          title="Move divider up"
-          @pointerdown.stop
-          @click.stop="nudgePanel(-60)"
-        >
-          ▲
-        </button>
-        <button
-          class="nudge-btn"
-          title="Move divider down"
-          @pointerdown.stop
-          @click.stop="nudgePanel(60)"
-        >
-          ▼
-        </button>
-      </div>
-    </div>
-
     <header class="panel-header">
       <div class="header-left">
         <span class="spotify-dot" :class="{ live: state.connected }"></span>
@@ -1785,77 +1671,9 @@ function toggleMute() {
   flex-direction: column;
   height: 100%;
   background: var(--bg);
-  padding: 17px 11px 7px;
+  padding: 7px 11px 7px;
   gap: 6px;
-  border-top: 1px solid var(--border);
   overflow: hidden;
-}
-
-.panel-grip {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 14px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: ns-resize;
-  z-index: 20;
-  touch-action: none;
-  user-select: none;
-  transition: background 0.15s;
-}
-
-.panel-grip:hover,
-.panel-grip.dragging {
-  background: rgba(255, 255, 255, 0.05);
-}
-
-.grip-nudges {
-  position: absolute;
-  right: 8px;
-  top: 50%;
-  transform: translateY(-50%);
-  display: flex;
-  gap: 2px;
-  opacity: 0;
-  transition: opacity 0.15s;
-}
-
-.panel-grip:hover .grip-nudges,
-.panel-grip.dragging .grip-nudges {
-  opacity: 1;
-}
-
-.nudge-btn {
-  border: none;
-  background: transparent;
-  color: var(--text-dim);
-  font-size: 8px;
-  line-height: 1;
-  padding: 2px 4px;
-  border-radius: 4px;
-  cursor: pointer;
-}
-
-.nudge-btn:hover {
-  background: rgba(255, 255, 255, 0.1);
-  color: var(--text);
-}
-
-.grip-pill {
-  width: 44px;
-  height: 3px;
-  border-radius: 999px;
-  background: #333b4f;
-  transition: background 0.15s, width 0.15s;
-}
-
-.panel-grip:hover .grip-pill,
-.panel-grip.dragging .grip-pill {
-  background: var(--spotify);
-  width: 64px;
 }
 
 .panel-header {
