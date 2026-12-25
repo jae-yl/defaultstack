@@ -5,3 +5,4 @@ jam-server/node_modules/
 jam-server/.wrangler/
 .DS_Store
 release/
+*.AppImage

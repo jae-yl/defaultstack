@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [windows-latest, ubuntu-latest]
 
     env:
       ELECTRON_MIRROR: https://github.com/castlabs/electron-releases/releases/download/
@@ -71,6 +71,5 @@ jobs:
           path: |
             release/*.exe
             release/*.AppImage
-            release/*.dmg
             release/*.yml
             release/*.blockmap
