@@ -33,9 +33,29 @@ const LIBRARY_REQUIRED_SCOPES = [
   'user-library-read',
   'user-library-modify',
 ];
-const POLL_INTERVAL_MS = 2000;
+const POLL_INTERVAL_MS = 8_000;
+const SDK_ACTIVE_FRESH_MS = 15_000;
+const DEVICES_POLL_INTERVAL_MS = 60_000;
 const AUTH_TIMEOUT_MS = 3 * 60 * 1000;
 const LAUNCH_GRACE_MS = 8000;
+
+function parseRetryAfterMs(headerValue, fallbackMs = 10_000, maxMs = 120_000) {
+  if (headerValue === null || headerValue === undefined) return fallbackMs;
+  const raw = String(headerValue).trim();
+  if (!raw) return fallbackMs;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const secs = Number(raw);
+    if (Number.isFinite(secs) && secs >= 0) {
+      return Math.max(2_000, Math.min(maxMs, Math.ceil(secs * 1000)));
+    }
+  }
+  const parsedDate = Date.parse(raw);
+  if (Number.isFinite(parsedDate)) {
+    const delta = parsedDate - Date.now();
+    return Math.max(2_000, Math.min(maxMs, Math.ceil(delta)));
+  }
+  return fallbackMs;
+}
 
 function base64UrlEncode(buffer) {
   return buffer
@@ -486,6 +506,9 @@ function createSpotifyController({ onStateChange } = {}) {
   let profileCache = null;
   let likedTrackCache = { trackId: '', isLiked: false };
   let userQueuedEntries = [];
+  let rateLimitedUntil = 0;
+  let lastDevicesFetchAt = 0;
+  let lastSdkStateAt = 0;
   let pollCount = 0;
   let isPolling = false;
   let error = '';
@@ -699,6 +722,11 @@ function createSpotifyController({ onStateChange } = {}) {
   }
 
   async function spotifyRequest(endpoint, options = {}) {
+    if (Date.now() < rateLimitedUntil) {
+      const waitSec = Math.max(1, Math.ceil((rateLimitedUntil - Date.now()) / 1000));
+      throw new Error(`Spotify rate limit active — retrying in ${waitSec}s.`);
+    }
+
     const token = await ensureAccessToken();
     if (!token) throw new Error('Not connected to Spotify');
 
@@ -711,6 +739,13 @@ function createSpotifyController({ onStateChange } = {}) {
     });
 
     if (res.status === 204) return null;
+    if (res.status === 429) {
+      const delayMs = parseRetryAfterMs(res.headers.get('retry-after'));
+      rateLimitedUntil = Date.now() + delayMs;
+      throw new Error(
+        `Spotify API 429: Rate limit exceeded — retrying in ${Math.ceil(delayMs / 1000)}s.`
+      );
+    }
     if (res.status === 401) {
       authData.expiresAt = 0;
       const refreshed = await ensureAccessToken();
@@ -722,6 +757,13 @@ function createSpotifyController({ onStateChange } = {}) {
         },
       });
       if (retry.status === 204) return null;
+      if (retry.status === 429) {
+        const delayMs = parseRetryAfterMs(retry.headers.get('retry-after'));
+        rateLimitedUntil = Date.now() + delayMs;
+        throw new Error(
+          `Spotify API 429: Rate limit exceeded — retrying in ${Math.ceil(delayMs / 1000)}s.`
+        );
+      }
       if (!retry.ok) {
         const text = await retry.text().catch(() => '');
         throw new Error(`Spotify API ${retry.status}: ${text || retry.statusText}`);
@@ -743,8 +785,10 @@ function createSpotifyController({ onStateChange } = {}) {
     return res.json().catch(() => null);
   }
 
-  async function refreshDevices() {
-    if (!isConnected() || destroyed) return;
+  async function refreshDevices({ force = false } = {}) {
+    if (!isConnected() || destroyed || Date.now() < rateLimitedUntil) return;
+    if (!force && Date.now() - lastDevicesFetchAt < DEVICES_POLL_INTERVAL_MS) return;
+    lastDevicesFetchAt = Date.now();
     try {
       const data = await spotifyRequest('/me/player/devices');
       devices = mapDevicesPayload(data);
@@ -762,6 +806,9 @@ function createSpotifyController({ onStateChange } = {}) {
     if (likedTrackCache.trackId === trackIdOrUri) {
       return likedTrackCache.isLiked;
     }
+    if (Date.now() < rateLimitedUntil) {
+      return false;
+    }
     try {
       const res = await spotifyRequest(
         `/me/library/contains?uris=${encodeURIComponent(uri)}`
@@ -774,8 +821,77 @@ function createSpotifyController({ onStateChange } = {}) {
     }
   }
 
+  function updateLocalPlayback(snapshot) {
+    lastSdkStateAt = Date.now();
+    if (!snapshot || typeof snapshot !== 'object' || !snapshot.trackUri) {
+      if (playback && builtInDeviceId && playback.deviceId === builtInDeviceId) {
+        playback = null;
+        emitState();
+      }
+      return getState();
+    }
+
+    const trackId = String(snapshot.trackId || '');
+    const prevTrackId = playback ? playback.trackId : '';
+    const isLiked =
+      trackId && likedTrackCache.trackId === trackId ? likedTrackCache.isLiked : false;
+
+    playback = {
+      isPlaying: Boolean(snapshot.isPlaying),
+      trackId,
+      trackUri: String(snapshot.trackUri || ''),
+      trackName: String(snapshot.trackName || 'Unknown Track'),
+      artists: String(snapshot.artists || ''),
+      albumName: String(snapshot.albumName || ''),
+      albumArt: String(snapshot.albumArt || ''),
+      progressMs: Math.max(0, Math.round(Number(snapshot.progressMs || 0))),
+      durationMs: Math.max(0, Math.round(Number(snapshot.durationMs || 0))),
+      shuffleState: Boolean(snapshot.shuffleState),
+      repeatState: String(snapshot.repeatState || 'off'),
+      volumePercent:
+        typeof snapshot.volumePercent === 'number'
+          ? snapshot.volumePercent
+          : playback
+            ? playback.volumePercent
+            : null,
+      deviceName: (playback && playback.deviceId === builtInDeviceId && playback.deviceName) || 'defaultstack',
+      deviceId: builtInDeviceId || (playback ? playback.deviceId : ''),
+      isLiked,
+    };
+
+    noActiveDevice = false;
+    if (/No active Spotify device/i.test(error)) {
+      error = '';
+    }
+    emitState();
+
+    if (
+      trackId &&
+      trackId !== prevTrackId &&
+      trackId !== likedTrackCache.trackId &&
+      Date.now() >= rateLimitedUntil
+    ) {
+      syncLikedState(trackId)
+        .then((liked) => {
+          if (playback && playback.trackId === trackId && playback.isLiked !== liked) {
+            playback = { ...playback, isLiked: liked };
+            emitState();
+          }
+        })
+        .catch(() => {});
+    }
+
+    return getState();
+  }
+
   async function refreshPlayback({ forceDevices = false, preserveError = false } = {}) {
     if (!isConnected() || isPolling || destroyed) return getState();
+    if (Date.now() < rateLimitedUntil) {
+      const waitSec = Math.max(1, Math.ceil((rateLimitedUntil - Date.now()) / 1000));
+      error = `Spotify rate limit active — retrying in ${waitSec}s.`;
+      emitState();
+      return getState();
+    }
     isPolling = true;
     try {
       const data = await spotifyRequest('/me/player');
@@ -787,8 +903,8 @@ function createSpotifyController({ onStateChange } = {}) {
       }
       playback = mapped;
       pollCount += 1;
-      if (forceDevices || !playback || pollCount % 5 === 1) {
-        await refreshDevices();
+      if (forceDevices || Date.now() - lastDevicesFetchAt >= DEVICES_POLL_INTERVAL_MS) {
+        await refreshDevices({ force: forceDevices });
       }
       if (playback || devices.some((d) => d.isActive)) {
         launching = false;
@@ -821,9 +937,11 @@ function createSpotifyController({ onStateChange } = {}) {
     if (!isConnected() || destroyed) return;
     refreshPlayback({ forceDevices: true });
     pollTimer = setInterval(() => {
-      if (!destroyed && isConnected()) {
-        refreshPlayback();
+      if (destroyed || !isConnected()) return;
+      if (builtInDeviceId && Date.now() - lastSdkStateAt < SDK_ACTIVE_FRESH_MS) {
+        return;
       }
+      refreshPlayback();
     }, POLL_INTERVAL_MS);
   }
 
@@ -992,6 +1110,9 @@ function createSpotifyController({ onStateChange } = {}) {
     profileCache = null;
     likedTrackCache = { trackId: '', isLiked: false };
     userQueuedEntries = [];
+    rateLimitedUntil = 0;
+    lastDevicesFetchAt = 0;
+    lastSdkStateAt = 0;
     noActiveDevice = false;
     error = '';
     await saveAuth();
@@ -1307,6 +1428,9 @@ function createSpotifyController({ onStateChange } = {}) {
       return launch();
     }
     if (action === 'refresh') {
+      if (Date.now() < rateLimitedUntil) {
+        return getState();
+      }
       error = '';
       noActiveDevice = false;
       return refreshPlayback({ forceDevices: true });
@@ -1391,6 +1515,15 @@ function createSpotifyController({ onStateChange } = {}) {
       }
     }
 
+    if (
+      !commandError &&
+      action !== 'transfer' &&
+      builtInDeviceId &&
+      Date.now() - lastSdkStateAt < 5_000
+    ) {
+      return getState();
+    }
+
     await refreshPlayback({
       forceDevices: action === 'transfer' || Boolean(commandError),
       preserveError: Boolean(commandError),
@@ -1413,6 +1546,7 @@ function createSpotifyController({ onStateChange } = {}) {
     launch,
     getAccessToken,
     registerLocalDevice,
+    updateLocalPlayback,
     getProfile,
     getPlaylists,
     getPlaylistTracks,
@@ -1436,6 +1570,7 @@ module.exports = {
   mapSearchPayload,
   mapQueuePayload,
   reconcileUserQueue,
+  parseRetryAfterMs,
   serializeAuthRecord,
   deserializeAuthRecord,
   REDIRECT_URI,

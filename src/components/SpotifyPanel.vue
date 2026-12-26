@@ -382,12 +382,45 @@ async function ensureSdkPlayer() {
     });
 
     player.addListener('player_state_changed', (sdkState) => {
-      if (!sdkState) return;
+      if (!sdkState) {
+        if (typeof api.syncSdkState === 'function') {
+          api.syncSdkState(null);
+        }
+        return;
+      }
       if (!isSeeking.value && typeof sdkState.position === 'number') {
         localProgressMs.value = sdkState.position;
       }
-      if (typeof api.command === 'function') {
-        api.command('refresh').then(applyState).catch(() => {});
+      const track = sdkState.track_window?.current_track || null;
+      const repeatMode =
+        sdkState.repeat_mode === 2
+          ? 'track'
+          : sdkState.repeat_mode === 1
+            ? 'context'
+            : 'off';
+      const images = Array.isArray(track?.album?.images) ? track.album.images : [];
+      const artists = Array.isArray(track?.artists)
+        ? track.artists.map((a) => a?.name).filter(Boolean).join(', ')
+        : '';
+      if (typeof api.syncSdkState === 'function') {
+        api.syncSdkState(
+          track
+            ? {
+                isPlaying: !sdkState.paused,
+                trackId: String(track.id || ''),
+                trackUri: String(track.uri || ''),
+                trackName: String(track.name || 'Unknown Track'),
+                artists,
+                albumName: String(track.album?.name || ''),
+                albumArt: images.length > 0 && images[0]?.url ? images[0].url : '',
+                progressMs: Number(sdkState.position || 0),
+                durationMs: Number(sdkState.duration || track.duration_ms || 0),
+                shuffleState: Boolean(sdkState.shuffle),
+                repeatState: repeatMode,
+                volumePercent: isAdjustingVolume.value ? volumeDraft.value : null,
+              }
+            : null
+        );
       }
     });
 
@@ -564,6 +597,39 @@ async function sendCommand(action, payload = {}) {
       // Non-fatal
     }
   }
+
+  // Handle basic transport actions locally on the built-in SDK player (0 Web API calls).
+  if (isBuiltInActive.value && sdkPlayer) {
+    try {
+      if (action === 'toggle' && hasTrack.value) {
+        await sdkPlayer.togglePlay();
+        return state.value;
+      }
+      if (action === 'play' && hasTrack.value) {
+        await sdkPlayer.resume();
+        return state.value;
+      }
+      if (action === 'pause') {
+        await sdkPlayer.pause();
+        return state.value;
+      }
+      if (action === 'next') {
+        await sdkPlayer.nextTrack();
+        return state.value;
+      }
+      if (action === 'previous') {
+        await sdkPlayer.previousTrack();
+        return state.value;
+      }
+      if (action === 'seek' && Number.isFinite(Number(payload?.positionMs))) {
+        await sdkPlayer.seek(Math.max(0, Math.round(Number(payload.positionMs))));
+        return state.value;
+      }
+    } catch {
+      // Fall back to Spotify Web API below
+    }
+  }
+
   const api = window.electronAPI?.spotify;
   if (!api) return null;
   const next = await api.command(action, payload);
@@ -768,7 +834,7 @@ function openPlaylistFromSearch(pl) {
 function onDeviceSelect(event) {
   const deviceId = event.target.value;
   if (deviceId) {
-    sendCommand('transfer', { deviceId, play: true });
+    sendCommand('transfer', { deviceId, play: Boolean(playback.value?.isPlaying) });
   }
 }
 
@@ -1644,7 +1710,7 @@ function toggleMute() {
                 v-for="device in state.devices"
                 :key="device.id"
                 class="device-pill"
-                @click="sendCommand('transfer', { deviceId: device.id, play: true })"
+                @click="sendCommand('transfer', { deviceId: device.id, play: Boolean(playback?.isPlaying) })"
               >
                 {{ device.name }}
               </button>

@@ -13,6 +13,7 @@ const {
   mapSearchPayload,
   mapQueuePayload,
   reconcileUserQueue,
+  parseRetryAfterMs,
 } = require('../electron/spotify');
 
 function createMockAsyncSafeStorage({ available = true, shouldReEncrypt = false } = {}) {
@@ -332,4 +333,13 @@ test('reconcileUserQueue highlights only FIFO user-added tracks at the front', (
     [false, false]
   );
   assert.deepEqual(r4.nextEntries, []);
+});
+
+test('parseRetryAfterMs parses seconds, clamps bounds, and falls back safely', () => {
+  assert.equal(parseRetryAfterMs('5'), 5_000);
+  assert.equal(parseRetryAfterMs('0'), 2_000);
+  assert.equal(parseRetryAfterMs('999'), 120_000);
+  assert.equal(parseRetryAfterMs(null, 10_000), 10_000);
+  assert.equal(parseRetryAfterMs('', 10_000), 10_000);
+  assert.equal(parseRetryAfterMs('invalid', 10_000), 10_000);
 });

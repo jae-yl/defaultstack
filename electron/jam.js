@@ -7,8 +7,8 @@ const DEFAULT_JAM_SERVER_URL = JAM_SERVER_URL;
 const DEFAULT_JAM_ROOM = JAM_ROOM_ID;
 
 const PING_INTERVAL_MS = 30_000;
-const DRIFT_CHECK_INTERVAL_MS = 4_000;
-const SYNC_COOLDOWN_MS = 2_000;
+const DRIFT_CHECK_INTERVAL_MS = 8_000;
+const SYNC_COOLDOWN_MS = 4_000;
 const MAX_RECONNECT_MS = 10_000;
 
 function normalizeWsUrl(serverUrl, roomId = DEFAULT_JAM_ROOM, secret = '') {
@@ -60,7 +60,7 @@ function computeSyncAction({
   clockOffsetMs = 0,
   nowMs = Date.now(),
   localPlayback = null,
-  driftThresholdMs = 1800,
+  driftThresholdMs = 2500,
 } = {}) {
   if (!room || !room.currentTrack || !room.currentTrack.uri) {
     if (localPlayback && localPlayback.isPlaying) {
@@ -288,6 +288,7 @@ function createJamController({
 
     const spotifyState = spotifyController.getState ? spotifyController.getState() : null;
     if (!spotifyState || !spotifyState.connected) return;
+    if (spotifyState.error && /429|rate limit/i.test(spotifyState.error)) return;
 
     const action = computeSyncAction({
       room,

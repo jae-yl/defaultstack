@@ -1057,6 +1057,12 @@ function registerIpcHandlers() {
       : null;
   });
 
+  ipcMain.on('spotify:sync-sdk-state', (_event, snapshot) => {
+    if (spotifyController && typeof spotifyController.updateLocalPlayback === 'function') {
+      spotifyController.updateLocalPlayback(snapshot);
+    }
+  });
+
   ipcMain.handle('spotify:command', (_event, action, payload) => {
     return spotifyController ? spotifyController.command(action, payload) : null;
   });

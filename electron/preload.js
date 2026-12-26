@@ -34,6 +34,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getAccessToken: () => ipcRenderer.invoke('spotify:get-access-token'),
     registerDevice: (deviceId) =>
       ipcRenderer.invoke('spotify:register-device', deviceId),
+    syncSdkState: (snapshot) =>
+      ipcRenderer.send('spotify:sync-sdk-state', snapshot),
     command: (action, payload) =>
       ipcRenderer.invoke('spotify:command', action, payload),
     getPlaylists: () => ipcRenderer.invoke('spotify:get-playlists'),
