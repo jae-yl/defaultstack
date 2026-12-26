@@ -7,6 +7,8 @@ const path = require('node:path');
 const {
   parseSensorsJson,
   parseLhmJson,
+  parseNvidiaSmiCsv,
+  parseWindowsNativePayload,
   getTemperatures,
 } = require('../electron/sensors');
 
@@ -176,4 +178,74 @@ test('getTemperatures returns valid unified schema and live readings on Linux hw
     assert.equal(typeof result.gpuTemp, 'number');
     assert.ok(Number.isFinite(result.gpuTemp));
   }
+});
+
+test('parseNvidiaSmiCsv parses GPU and memory temps and handles [N/A]', () => {
+  assert.deepEqual(
+    parseNvidiaSmiCsv('NVIDIA GeForce RTX 4080, 52, 64\n'),
+    { gpuTemp: 52, gpuMemTemp: 64, name: 'NVIDIA GeForce RTX 4080' }
+  );
+  assert.deepEqual(
+    parseNvidiaSmiCsv('NVIDIA GeForce RTX 3060, 48, [N/A]'),
+    { gpuTemp: 48, gpuMemTemp: null, name: 'NVIDIA GeForce RTX 3060' }
+  );
+  assert.deepEqual(parseNvidiaSmiCsv(''), { gpuTemp: null, gpuMemTemp: null, name: '' });
+  assert.deepEqual(parseNvidiaSmiCsv('not,a,temp'), {
+    gpuTemp: null,
+    gpuMemTemp: null,
+    name: '',
+  });
+});
+
+test('parseWindowsNativePayload handles LHM/OHM WMI sensors and native fallbacks', () => {
+  const wmiRes = parseWindowsNativePayload({
+    wmiSource: 'root\\LibreHardwareMonitor',
+    wmiHardware: [
+      { identifier: '/amdcpu/0', name: 'AMD Ryzen 7 7800X3D', hardwareType: 'Cpu' },
+      { identifier: '/gpu-nvidia/0', name: 'RTX 4080', hardwareType: 'GpuNvidia' },
+      { identifier: '/memory', name: 'Generic Memory', hardwareType: 'Memory' },
+      { identifier: '/nvme/0', name: 'Samsung 990 PRO', hardwareType: 'Storage' },
+    ],
+    wmiSensors: [
+      { parent: '/amdcpu/0', name: 'Core (Tctl/Tdie)', sensorType: 'Temperature', value: 62.5 },
+      { parent: '/amdcpu/0', name: 'CCD1 (Tdie)', sensorType: 'Temperature', value: 55.2 },
+      { parent: '/gpu-nvidia/0', name: 'GPU Core', sensorType: 'Temperature', value: 49.0 },
+      { parent: '/gpu-nvidia/0', name: 'GPU Hot Spot', sensorType: 'Temperature', value: 61.3 },
+      { parent: '/gpu-nvidia/0', name: 'GPU Memory Junction', sensorType: 'Temperature', value: 68.0 },
+      { parent: '/memory', name: 'DIMM #1', sensorType: 'Temperature', value: 38.5 },
+      { parent: '/nvme/0', name: 'Temperature', sensorType: 'Temperature', value: 41.0 },
+    ],
+  });
+
+  assert.equal(wmiRes.source, 'lhm-wmi');
+  assert.equal(wmiRes.cpuTemp, 62.5);
+  assert.equal(wmiRes.gpuTemp, 49.0);
+  assert.equal(wmiRes.memoryTemp, 38.5);
+  assert.deepEqual(wmiRes.drives, [{ name: 'Samsung 990 PRO', temp: 41.0 }]);
+  assert.deepEqual(wmiRes.extras, [
+    { name: 'GPU Junction', category: 'gpu', temp: 61.3 },
+    { name: 'CPU CCD1 (Tdie)', category: 'cpu', temp: 55.2 },
+    { name: 'RAM DIMM 1', category: 'memory', temp: 38.5 },
+    { name: 'GPU Memory', category: 'gpu', temp: 68.0 },
+  ]);
+
+  const nativeRes = parseWindowsNativePayload(
+    {
+      d3dkmtGpuTemps: [53.2],
+      thermalZones: [
+        { name: '\\_TZ.TZ00', tempC: 46.5 },
+        { name: '\\_TZ.OTHER', tempC: 40.0 },
+      ],
+      drives: [{ name: 'WD Black SN850X', temp: 39 }],
+    },
+    { gpuTemp: 54.0, gpuMemTemp: 66.0, name: 'RTX 4080' }
+  );
+
+  assert.equal(nativeRes.source, 'win-native');
+  assert.equal(nativeRes.cpuTemp, 46.5);
+  assert.equal(nativeRes.gpuTemp, 54.0);
+  assert.deepEqual(nativeRes.drives, [{ name: 'WD Black SN850X', temp: 39 }]);
+  assert.deepEqual(nativeRes.extras, [
+    { name: 'GPU Memory', category: 'gpu', temp: 66.0 },
+  ]);
 });

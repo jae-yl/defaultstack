@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const {
   DEFAULT_PANEL_RATIOS,
+  DEFAULT_SPOTIFY_VOLUME,
   loadSettings,
   saveSettings,
   resolveWindowBounds,
@@ -14,6 +15,7 @@ const {
   normalizePanelRatios,
   adjustRatiosFromDivider,
   computePanelBounds,
+  normalizeSpotifyVolume,
   isDiscordOrigin,
   shouldGrantDiscordPermission,
 } = require('../electron/settings');
@@ -253,4 +255,17 @@ test('shouldGrantDiscordPermission handles Electron 45 securityOrigin and empty 
     }),
     false
   );
+});
+
+test('normalizeSpotifyVolume clamps, preserves mute, and falls back to default', () => {
+  assert.equal(DEFAULT_SPOTIFY_VOLUME, 30);
+  assert.equal(normalizeSpotifyVolume(45), 45);
+  assert.equal(normalizeSpotifyVolume(0), 0);
+  assert.equal(normalizeSpotifyVolume(42.6), 43);
+  assert.equal(normalizeSpotifyVolume(-15), 0);
+  assert.equal(normalizeSpotifyVolume(150), 100);
+  assert.equal(normalizeSpotifyVolume(null), DEFAULT_SPOTIFY_VOLUME);
+  assert.equal(normalizeSpotifyVolume(undefined), DEFAULT_SPOTIFY_VOLUME);
+  assert.equal(normalizeSpotifyVolume(''), DEFAULT_SPOTIFY_VOLUME);
+  assert.equal(normalizeSpotifyVolume('abc'), DEFAULT_SPOTIFY_VOLUME);
 });

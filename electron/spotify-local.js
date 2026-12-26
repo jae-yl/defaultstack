@@ -146,44 +146,6 @@ function parseBusctlMprisPayload(rawJson, serviceName = DEFAULT_MPRIS_SERVICE) {
   };
 }
 
-function parseMacOsSpotifyJson(rawJson) {
-  const data = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
-  if (!data || !data.running) {
-    return emptyLocalState();
-  }
-
-  const positionSec = Number(data.playerPosition || 0);
-  const durationMs = Number(data.durationMs || 0);
-  const volumeRaw = data.soundVolume;
-  const volumePercent =
-    typeof volumeRaw === 'number' && Number.isFinite(volumeRaw)
-      ? Math.max(0, Math.min(100, Math.round(volumeRaw)))
-      : null;
-
-  const deviceName = 'Spotify Desktop';
-  const trackName = String(data.trackName || '').trim();
-
-  return {
-    running: true,
-    deviceName,
-    trackId: String(data.trackId || ''),
-    serviceName: 'macos-jxa',
-    playback: {
-      isPlaying: data.playerState === 'playing',
-      trackName,
-      artists: String(data.artists || '').trim(),
-      albumName: String(data.albumName || '').trim(),
-      albumArt: normalizeArtUrl(String(data.albumArt || '')),
-      progressMs: Number.isFinite(positionSec) && positionSec >= 0 ? Math.floor(positionSec * 1000) : 0,
-      durationMs: Number.isFinite(durationMs) && durationMs > 0 ? Math.floor(durationMs) : 0,
-      shuffleState: Boolean(data.shuffling),
-      repeatState: data.repeating ? 'context' : 'off',
-      volumePercent,
-      deviceName,
-    },
-  };
-}
-
 function parseWindowsSmtcJson(rawJson) {
   const data = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
   if (!data || !data.running) {
@@ -545,111 +507,6 @@ async function sendLinuxSpotifyCommand(action, payload = {}, currentState = null
   }
 }
 
-async function getMacOsSpotifyState() {
-  const script = `
-    if (!Application('Spotify').running()) {
-      JSON.stringify({ running: false });
-    } else {
-      const s = Application('Spotify');
-      const track = s.currentTrack();
-      let info = {
-        running: true,
-        playerState: s.playerState(),
-        shuffling: s.shuffling(),
-        repeating: s.repeating(),
-        soundVolume: s.soundVolume(),
-        playerPosition: s.playerPosition(),
-        trackName: '',
-        artists: '',
-        albumName: '',
-        albumArt: '',
-        durationMs: 0,
-        trackId: ''
-      };
-      try {
-        if (track) {
-          info.trackName = track.name() || '';
-          info.artists = track.artist() || '';
-          info.albumName = track.album() || '';
-          info.albumArt = track.artworkUrl() || '';
-          info.durationMs = Number(track.duration() || 0);
-          info.trackId = track.id() || '';
-        }
-      } catch (e) {}
-      JSON.stringify(info);
-    }
-  `;
-
-  try {
-    const { stdout } = await execFilePromise('osascript', ['-l', 'JavaScript', '-e', script]);
-    return parseMacOsSpotifyJson(stdout.trim());
-  } catch {
-    return emptyLocalState();
-  }
-}
-
-async function sendMacOsSpotifyCommand(action, payload = {}, currentState = null) {
-  let body = '';
-  switch (action) {
-    case 'play':
-      body = 's.play();';
-      break;
-    case 'pause':
-      body = 's.pause();';
-      break;
-    case 'toggle':
-      body = 's.playpause();';
-      break;
-    case 'next':
-      body = 's.nextTrack();';
-      break;
-    case 'previous':
-      body = 's.previousTrack();';
-      break;
-    case 'shuffle': {
-      const next =
-        typeof payload.state === 'boolean'
-          ? payload.state
-          : !(currentState && currentState.playback && currentState.playback.shuffleState);
-      body = `s.shuffling = ${next ? 'true' : 'false'};`;
-      break;
-    }
-    case 'repeat': {
-      const next =
-        typeof payload.state === 'string'
-          ? payload.state !== 'off'
-          : !((currentState && currentState.playback && currentState.playback.repeatState) !== 'off');
-      body = `s.repeating = ${next ? 'true' : 'false'};`;
-      break;
-    }
-    case 'volume': {
-      const pct = Math.max(0, Math.min(100, Math.round(Number(payload.percent))));
-      if (Number.isFinite(pct)) {
-        body = `s.soundVolume = ${pct};`;
-      }
-      break;
-    }
-    case 'seek': {
-      const sec = Math.max(0, Number(payload.positionMs) / 1000);
-      if (Number.isFinite(sec)) {
-        body = `s.playerPosition = ${sec.toFixed(2)};`;
-      }
-      break;
-    }
-    case 'raise':
-      body = 's.activate();';
-      break;
-    case 'refresh':
-      return;
-    default:
-      throw new Error(`Unknown Spotify command: ${action}`);
-  }
-
-  if (!body) return;
-  const script = `const s = Application('Spotify'); if (s.running()) { ${body} }`;
-  await execFilePromise('osascript', ['-l', 'JavaScript', '-e', script]);
-}
-
 const WIN_SMTC_HEADER = `
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $null = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime]
@@ -869,26 +726,6 @@ async function launchSpotifyApp() {
     };
   }
 
-  if (process.platform === 'darwin') {
-    try {
-      await execFilePromise('open', ['-a', 'Spotify']);
-      return { launched: true, method: 'open' };
-    } catch {
-      if (shell && typeof shell.openExternal === 'function') {
-        try {
-          await shell.openExternal('spotify:');
-          return { launched: true, method: 'protocol' };
-        } catch {
-          // Fall through
-        }
-      }
-      return {
-        launched: false,
-        error: 'Could not launch Spotify. Please make sure Spotify is installed.',
-      };
-    }
-  }
-
   if (shell && typeof shell.openExternal === 'function') {
     try {
       await shell.openExternal('spotify:');
@@ -906,7 +743,6 @@ async function launchSpotifyApp() {
 
 async function getLocalSpotifyState() {
   if (process.platform === 'linux') return getLinuxSpotifyState();
-  if (process.platform === 'darwin') return getMacOsSpotifyState();
   if (process.platform === 'win32') return getWindowsSpotifyState();
   return emptyLocalState();
 }
@@ -914,9 +750,6 @@ async function getLocalSpotifyState() {
 async function sendLocalSpotifyCommand(action, payload = {}, currentState = null) {
   if (process.platform === 'linux') {
     return sendLinuxSpotifyCommand(action, payload, currentState);
-  }
-  if (process.platform === 'darwin') {
-    return sendMacOsSpotifyCommand(action, payload, currentState);
   }
   if (process.platform === 'win32') {
     return sendWindowsSpotifyCommand(action, payload, currentState);
@@ -927,7 +760,6 @@ module.exports = {
   normalizeArtUrl,
   findSpotifyMprisService,
   parseBusctlMprisPayload,
-  parseMacOsSpotifyJson,
   parseWindowsSmtcJson,
   getLocalSpotifyState,
   sendLocalSpotifyCommand,

@@ -6,6 +6,7 @@ const http = require('http');
 const path = require('path');
 const { app, safeStorage, shell } = require('electron');
 const { launchSpotifyApp } = require('./spotify-local');
+const { DEFAULT_SPOTIFY_VOLUME, normalizeSpotifyVolume } = require('./settings');
 
 // Paste your Spotify Developer App Client ID here so friends get 1-click sign-in.
 // OAuth 2.0 PKCE requires no Client Secret, so the Client ID is safe to include in the repo.
@@ -491,7 +492,7 @@ function reconcileUserQueue(queueTracks, trackedEntries, nowMs = Date.now()) {
   };
 }
 
-function createSpotifyController({ onStateChange } = {}) {
+function createSpotifyController({ onStateChange, loadVolume, saveVolume } = {}) {
   let authData = {
     clientId: DEFAULT_SPOTIFY_CLIENT_ID,
     accessToken: '',
@@ -500,6 +501,7 @@ function createSpotifyController({ onStateChange } = {}) {
   };
   let storageEncrypted = false;
   let saveQueue = Promise.resolve();
+  let savedVolumePercent = DEFAULT_SPOTIFY_VOLUME;
   let playback = null;
   let devices = [];
   let builtInDeviceId = '';
@@ -552,6 +554,7 @@ function createSpotifyController({ onStateChange } = {}) {
       redirectUri: REDIRECT_URI,
       storageEncrypted,
       builtInDeviceId,
+      savedVolumePercent,
       playback,
       devices,
       noActiveDevice,
@@ -657,7 +660,30 @@ function createSpotifyController({ onStateChange } = {}) {
     return saveQueue;
   }
 
+  function setSavedVolume(percent) {
+    const nextVol = normalizeSpotifyVolume(percent, savedVolumePercent);
+    savedVolumePercent = nextVol;
+    try {
+      if (typeof saveVolume === 'function') {
+        saveVolume(nextVol);
+      }
+    } catch {
+      // Non-fatal
+    }
+    if (playback && builtInDeviceId && playback.deviceId === builtInDeviceId) {
+      playback = { ...playback, volumePercent: nextVol };
+    }
+    return savedVolumePercent;
+  }
+
   async function init() {
+    if (typeof loadVolume === 'function') {
+      try {
+        savedVolumePercent = normalizeSpotifyVolume(loadVolume(), DEFAULT_SPOTIFY_VOLUME);
+      } catch {
+        savedVolumePercent = DEFAULT_SPOTIFY_VOLUME;
+      }
+    }
     await loadAuth();
     return getState();
   }
@@ -1325,6 +1351,7 @@ function createSpotifyController({ onStateChange } = {}) {
             `/me/player/volume?volume_percent=${vol}${resolveTargetDeviceQuery('&', forcedDeviceId)}`,
             { method: 'PUT' }
           );
+          setSavedVolume(vol);
         }
         break;
       }
@@ -1533,6 +1560,13 @@ function createSpotifyController({ onStateChange } = {}) {
 
   function destroy() {
     destroyed = true;
+    try {
+      if (typeof saveVolume === 'function') {
+        saveVolume(savedVolumePercent);
+      }
+    } catch {
+      // Non-fatal
+    }
     cleanupAuthServer();
     clearLaunchTimers();
     stopPolling();
@@ -1547,6 +1581,7 @@ function createSpotifyController({ onStateChange } = {}) {
     getAccessToken,
     registerLocalDevice,
     updateLocalPlayback,
+    setSavedVolume,
     getProfile,
     getPlaylists,
     getPlaylistTracks,

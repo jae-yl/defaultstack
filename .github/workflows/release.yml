@@ -42,13 +42,13 @@ jobs:
         run: npm run build
 
       - name: Set up Python (for optional CastLabs EVS signing)
-        if: runner.os != 'Linux' && env.EVS_ACCOUNT_NAME != '' && env.EVS_PASSWD != ''
+        if: runner.os == 'Windows' && env.EVS_ACCOUNT_NAME != '' && env.EVS_PASSWD != ''
         uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
       - name: Install castlabs-evs
-        if: runner.os != 'Linux' && env.EVS_ACCOUNT_NAME != '' && env.EVS_PASSWD != ''
+        if: runner.os == 'Windows' && env.EVS_ACCOUNT_NAME != '' && env.EVS_PASSWD != ''
         run: pip install castlabs-evs
 
       - name: Sync package.json version from tag

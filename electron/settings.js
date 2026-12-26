@@ -301,9 +301,19 @@ function shouldGrantDiscordPermission({
   return false;
 }
 
+const DEFAULT_SPOTIFY_VOLUME = 30;
+
+function normalizeSpotifyVolume(value, fallback = DEFAULT_SPOTIFY_VOLUME) {
+  if (value === null || value === undefined || value === '') return fallback;
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(0, Math.min(100, Math.round(num)));
+}
+
 module.exports = {
   DEFAULT_PANEL_RATIOS,
   DEFAULT_MIN_PANEL_PX,
+  DEFAULT_SPOTIFY_VOLUME,
   loadSettings,
   saveSettings,
   resolveWindowBounds,
@@ -311,6 +321,7 @@ module.exports = {
   normalizePanelRatios,
   adjustRatiosFromDivider,
   computePanelBounds,
+  normalizeSpotifyVolume,
   isDiscordOrigin,
   shouldGrantDiscordPermission,
 };

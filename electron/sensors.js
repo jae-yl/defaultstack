@@ -1,6 +1,6 @@
 'use strict';
 
-const { execFile } = require('child_process');
+const { execFile, spawn } = require('child_process');
 const fs = require('fs/promises');
 const path = require('path');
 
@@ -377,11 +377,593 @@ function parseLhmJson(tree) {
   };
 }
 
+const LHM_HTTP_COOLDOWN_MS = 15_000;
+const WIN_POLL_TIMEOUT_MS = 3_500;
+let lhmHttpSkipUntil = 0;
+let nvidiaSmiPathCache = null;
+let winWorker = null;
+let winWorkerBuffer = '';
+let winWorkerPending = null;
+
+function parseNvidiaSmiCsv(csvText) {
+  const empty = { gpuTemp: null, gpuMemTemp: null, name: '' };
+  if (typeof csvText !== 'string' || !csvText.trim()) return empty;
+
+  const lines = csvText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  for (const line of lines) {
+    const parts = line.split(',').map((p) => p.trim());
+    if (parts.length < 2) continue;
+    const name = parts[0] || '';
+    const parseCell = (val) => {
+      if (!val || /n\/a|not supported|unknown/i.test(val)) return null;
+      const num = Number(val);
+      return Number.isFinite(num) ? round1(num) : null;
+    };
+    const gpuTemp = parseCell(parts[1]);
+    const gpuMemTemp = parts.length >= 3 ? parseCell(parts[2]) : null;
+    if (gpuTemp !== null || gpuMemTemp !== null) {
+      return { gpuTemp, gpuMemTemp, name };
+    }
+  }
+
+  return empty;
+}
+
+function classifyWmiHardware(hwType, identifier, name) {
+  const combined = `${hwType || ''} ${identifier || ''} ${name || ''}`.toLowerCase();
+  if (/cpunvidia|gpunvidia|gpuamd|gpuintel|\bgpu\b|radeon|geforce|rtx|gtx|arc /.test(combined)) {
+    return 'gpu';
+  }
+  if (/\bcpu\b|ryzen|intel core|processor/.test(combined)) {
+    return 'cpu';
+  }
+  if (/\bmemory\b|\bram\b|\bddr\b|dimm/.test(combined)) {
+    return 'memory';
+  }
+  if (/\bstorage\b|\bhdd\b|\bssd\b|nvme/.test(combined)) {
+    return 'drive';
+  }
+  return 'other';
+}
+
+function parseWindowsNativePayload(payload, nvidiaResult = null) {
+  const data = payload && typeof payload === 'object' ? payload : {};
+  let cpuTemp = null;
+  let gpuTemp = null;
+  let gpuHotspot = null;
+  let gpuMemory = null;
+  const memoryTemps = [];
+  const drives = [];
+  const extras = [];
+  let hasWmiReading = false;
+  let hasNativeReading = false;
+  let hasNvidiaReading = false;
+
+  const wmiHardware = Array.isArray(data.wmiHardware) ? data.wmiHardware : [];
+  const wmiSensors = Array.isArray(data.wmiSensors) ? data.wmiSensors : [];
+  const hwMap = new Map();
+  for (const hw of wmiHardware) {
+    if (!hw || !hw.identifier) continue;
+    hwMap.set(String(hw.identifier), {
+      name: String(hw.name || ''),
+      hardwareType: String(hw.hardwareType || ''),
+      kind: classifyWmiHardware(hw.hardwareType, hw.identifier, hw.name),
+    });
+  }
+
+  for (const sensor of wmiSensors) {
+    if (!sensor || typeof sensor !== 'object') continue;
+    const type = String(sensor.sensorType || '');
+    if (type && !/temperature/i.test(type)) continue;
+    const temp = round1(Number(sensor.value));
+    if (temp === null) continue;
+
+    const parent = hwMap.get(String(sensor.parent || ''));
+    const kind = parent
+      ? parent.kind
+      : classifyWmiHardware('', sensor.parent || sensor.identifier, sensor.name);
+    const label = String(sensor.name || '');
+
+    if (kind === 'cpu') {
+      hasWmiReading = true;
+      const isCcd = /\bccd\d*/i.test(label);
+      if (!isCcd && /package|tctl/i.test(label)) {
+        cpuTemp = temp;
+      } else if (!isCcd && /\btdie\b/i.test(label) && cpuTemp === null) {
+        cpuTemp = temp;
+      } else if (/core\s*(average|max)/i.test(label) && cpuTemp === null) {
+        cpuTemp = temp;
+      } else if (cpuTemp === null && /core/i.test(label)) {
+        cpuTemp = temp;
+      } else if (label && !/distance to tjmax/i.test(label)) {
+        extras.push({ name: formatCpuExtraLabel(label), category: 'cpu', temp });
+      }
+    } else if (kind === 'gpu') {
+      hasWmiReading = true;
+      if (/mem/i.test(label)) {
+        gpuMemory = temp;
+      } else if (/hot\s*spot|junction/i.test(label)) {
+        gpuHotspot = temp;
+      } else if (/core|edge|gpu/i.test(label) && gpuTemp === null) {
+        gpuTemp = temp;
+      }
+    } else if (kind === 'memory') {
+      hasWmiReading = true;
+      memoryTemps.push(temp);
+      extras.push({
+        name: `RAM DIMM ${memoryTemps.length}`,
+        category: 'memory',
+        temp,
+      });
+    } else if (kind === 'drive') {
+      hasWmiReading = true;
+      if (/^temperature$/i.test(label) || /composite|drive/i.test(label)) {
+        drives.push({
+          name: (parent && parent.name) || `Drive ${drives.length}`,
+          temp,
+        });
+      }
+    }
+  }
+
+  if (gpuHotspot !== null) {
+    extras.unshift({ name: 'GPU Junction', category: 'gpu', temp: gpuHotspot });
+  }
+  if (gpuMemory !== null) {
+    extras.push({ name: 'GPU Memory', category: 'gpu', temp: gpuMemory });
+  }
+
+  // Merge nvidia-smi result
+  if (nvidiaResult && typeof nvidiaResult === 'object') {
+    const nvGpu = round1(nvidiaResult.gpuTemp);
+    const nvMem = round1(nvidiaResult.gpuMemTemp);
+    if (nvGpu !== null && gpuTemp === null) {
+      gpuTemp = nvGpu;
+      hasNvidiaReading = true;
+    }
+    if (nvMem !== null && gpuMemory === null) {
+      gpuMemory = nvMem;
+      extras.push({ name: 'GPU Memory', category: 'gpu', temp: nvMem });
+      hasNvidiaReading = true;
+    }
+  }
+
+  // Merge Windows Task Manager D3DKMT GPU temperatures
+  const d3dkmtTemps = Array.isArray(data.d3dkmtGpuTemps) ? data.d3dkmtGpuTemps : [];
+  if (gpuTemp === null && d3dkmtTemps.length > 0) {
+    const valid = d3dkmtTemps
+      .map((v) => round1(Number(v)))
+      .filter((v) => v !== null && v > 0 && v < 150);
+    if (valid.length > 0) {
+      gpuTemp = Math.max(...valid);
+      hasNativeReading = true;
+    }
+  }
+
+  // Merge unprivileged thermal zones as CPU fallback
+  const thermalZones = Array.isArray(data.thermalZones) ? data.thermalZones : [];
+  if (cpuTemp === null && thermalZones.length > 0) {
+    const validZones = thermalZones
+      .map((z) => ({
+        name: String((z && z.name) || ''),
+        temp: round1(Number(z && z.tempC)),
+      }))
+      .filter((z) => z.temp !== null && z.temp > 10 && z.temp < 130);
+    if (validZones.length > 0) {
+      const preferred = validZones.find((z) => /cpu|proc|pkg|tz0/i.test(z.name));
+      cpuTemp = preferred ? preferred.temp : Math.max(...validZones.map((z) => z.temp));
+      hasNativeReading = true;
+    }
+  }
+
+  // Merge PhysicalDisk / StorageReliabilityCounter drives if WMI had none
+  const nativeDrives = Array.isArray(data.drives) ? data.drives : [];
+  if (drives.length === 0 && nativeDrives.length > 0) {
+    nativeDrives.forEach((d, idx) => {
+      const temp = round1(Number(d && d.temp));
+      if (temp !== null && temp > 0 && temp < 120) {
+        drives.push({ name: String((d && d.name) || `Drive ${idx}`), temp });
+        hasNativeReading = true;
+      }
+    });
+  }
+
+  const memoryTemp =
+    memoryTemps.length > 0 ? round1(Math.max(...memoryTemps)) : null;
+
+  let source = 'unavailable';
+  if (hasWmiReading) {
+    source = 'lhm-wmi';
+  } else if (hasNativeReading) {
+    source = 'win-native';
+  } else if (hasNvidiaReading) {
+    source = 'nvidia-smi';
+  }
+
+  return {
+    cpuTemp,
+    gpuTemp,
+    memoryTemp,
+    drives,
+    extras,
+    source,
+    updatedAt: Date.now(),
+  };
+}
+
+async function resolveNvidiaSmiPath() {
+  if (nvidiaSmiPathCache !== null) return nvidiaSmiPathCache;
+  const candidates = [
+    'nvidia-smi',
+    'C:\\Windows\\System32\\nvidia-smi.exe',
+    'C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvidia-smi.exe',
+  ];
+  for (const bin of candidates) {
+    try {
+      await execFilePromise(bin, ['--version'], { timeout: 1000, windowsHide: true });
+      nvidiaSmiPathCache = bin;
+      return bin;
+    } catch {
+      // Try next candidate
+    }
+  }
+  nvidiaSmiPathCache = 'none';
+  return 'none';
+}
+
+async function readNvidiaSmi() {
+  const bin = await resolveNvidiaSmiPath();
+  if (!bin || bin === 'none') return null;
+  try {
+    const { stdout } = await execFilePromise(
+      bin,
+      ['--query-gpu=name,temperature.gpu,temperature.memory', '--format=csv,noheader,nounits'],
+      { timeout: 1500, windowsHide: true }
+    );
+    return parseNvidiaSmiCsv(stdout);
+  } catch {
+    return null;
+  }
+}
+
+const WIN_SENSOR_WORKER_SCRIPT = `
+$ErrorActionPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'
+
+$d3dCode = @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+public static class D3DKMTGpuTemp {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct LUID {
+        public uint LowPart;
+        public int HighPart;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct D3DKMT_ADAPTERINFO {
+        public uint hAdapter;
+        public LUID AdapterLuid;
+        public uint NumOfSources;
+        public int bPresentMoveRegionsPreferred;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct D3DKMT_ENUMADAPTERS2 {
+        public uint NumAdapters;
+        public IntPtr pAdapters;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct D3DKMT_CLOSEADAPTER {
+        public uint hAdapter;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct D3DKMT_QUERYADAPTERINFO {
+        public uint hAdapter;
+        public int Type;
+        public IntPtr pPrivateDriverData;
+        public uint PrivateDriverDataSize;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct D3DKMT_ADAPTER_PERFDATA {
+        public uint PhysicalAdapterIndex;
+        public ulong MemoryFrequency;
+        public ulong MaxMemoryFrequency;
+        public ulong MaxMemoryFrequencyOC;
+        public ulong MemoryBandwidth;
+        public ulong PCIEBandwidth;
+        public uint FanRPM;
+        public uint Power;
+        public uint Temperature;
+        public byte PowerStateOverride;
+    }
+
+    [DllImport("gdi32.dll")]
+    private static extern int D3DKMTEnumAdapters2(ref D3DKMT_ENUMADAPTERS2 pData);
+
+    [DllImport("gdi32.dll")]
+    private static extern int D3DKMTQueryAdapterInfo(ref D3DKMT_QUERYADAPTERINFO pData);
+
+    [DllImport("gdi32.dll")]
+    private static extern int D3DKMTCloseAdapter(ref D3DKMT_CLOSEADAPTER pData);
+
+    public static double[] GetTemps() {
+        var temps = new List<double>();
+        var enumData = new D3DKMT_ENUMADAPTERS2();
+        if (D3DKMTEnumAdapters2(ref enumData) != 0 || enumData.NumAdapters == 0) {
+            return temps.ToArray();
+        }
+        int itemSize = Marshal.SizeOf(typeof(D3DKMT_ADAPTERINFO));
+        int count = (int)enumData.NumAdapters;
+        IntPtr buf = Marshal.AllocHGlobal(itemSize * count);
+        try {
+            enumData.pAdapters = buf;
+            if (D3DKMTEnumAdapters2(ref enumData) != 0) {
+                return temps.ToArray();
+            }
+            int perfSize = Marshal.SizeOf(typeof(D3DKMT_ADAPTER_PERFDATA));
+            IntPtr perfBuf = Marshal.AllocHGlobal(perfSize);
+            try {
+                for (int i = 0; i < (int)enumData.NumAdapters; i++) {
+                    IntPtr entryPtr = IntPtr.Add(buf, i * itemSize);
+                    var info = (D3DKMT_ADAPTERINFO)Marshal.PtrToStructure(entryPtr, typeof(D3DKMT_ADAPTERINFO));
+                    if (info.hAdapter == 0) continue;
+                    try {
+                        var query = new D3DKMT_QUERYADAPTERINFO {
+                            hAdapter = info.hAdapter,
+                            Type = 62,
+                            pPrivateDriverData = perfBuf,
+                            PrivateDriverDataSize = (uint)perfSize
+                        };
+                        if (D3DKMTQueryAdapterInfo(ref query) == 0) {
+                            var perf = (D3DKMT_ADAPTER_PERFDATA)Marshal.PtrToStructure(perfBuf, typeof(D3DKMT_ADAPTER_PERFDATA));
+                            if (perf.Temperature > 0) {
+                                temps.Add(Math.Round(perf.Temperature / 10.0, 1));
+                            }
+                        }
+                    } finally {
+                        var closeData = new D3DKMT_CLOSEADAPTER { hAdapter = info.hAdapter };
+                        D3DKMTCloseAdapter(ref closeData);
+                    }
+                }
+            } finally {
+                Marshal.FreeHGlobal(perfBuf);
+            }
+        } finally {
+            Marshal.FreeHGlobal(buf);
+        }
+        return temps.ToArray();
+    }
+}
+"@
+
+try { Add-Type -TypeDefinition $d3dCode -Language CSharp | Out-Null } catch {}
+
+$cachedDrives = @()
+$lastDrivesAt = [DateTime]::MinValue
+
+while ($true) {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line -or $line -eq 'QUIT') { break }
+
+    $wmiSource = ''
+    $wmiHardware = @()
+    $wmiSensors = @()
+
+    foreach ($ns in @('root\\LibreHardwareMonitor', 'root\\OpenHardwareMonitor')) {
+        $sensors = Get-CimInstance -Namespace $ns -ClassName Sensor -Filter "SensorType='Temperature'" -ErrorAction SilentlyContinue
+        if ($sensors) {
+            $wmiSource = $ns
+            $hw = Get-CimInstance -Namespace $ns -ClassName Hardware -ErrorAction SilentlyContinue
+            if ($hw) {
+                $wmiHardware = @($hw | ForEach-Object {
+                    @{
+                        identifier = [string]$_.Identifier
+                        name = [string]$_.Name
+                        hardwareType = [string]$_.HardwareType
+                    }
+                })
+            }
+            $wmiSensors = @($sensors | ForEach-Object {
+                @{
+                    identifier = [string]$_.Identifier
+                    name = [string]$_.Name
+                    parent = [string]$_.Parent
+                    sensorType = [string]$_.SensorType
+                    value = [double]$_.Value
+                }
+            })
+            break
+        }
+    }
+
+    $d3dTemps = @()
+    try {
+        $rawD3d = [D3DKMTGpuTemp]::GetTemps()
+        if ($rawD3d) { $d3dTemps = @($rawD3d) }
+    } catch {}
+
+    $tzList = @()
+    if ($wmiSensors.Count -eq 0) {
+        $perfTz = Get-CimInstance -ClassName Win32_PerfFormattedData_Counters_ThermalZoneInformation -ErrorAction SilentlyContinue
+        if ($perfTz) {
+            foreach ($z in $perfTz) {
+                if ($z.Temperature -gt 0) {
+                    $tzList += @{ name = [string]$z.Name; tempC = [math]::Round(([double]$z.Temperature) - 273.15, 1) }
+                }
+            }
+        }
+        if ($tzList.Count -eq 0) {
+            $acpiTz = Get-CimInstance -Namespace 'root\\WMI' -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction SilentlyContinue
+            if ($acpiTz) {
+                foreach ($z in $acpiTz) {
+                    if ($z.CurrentTemperature -gt 0) {
+                        $tzList += @{ name = [string]$z.InstanceName; tempC = [math]::Round(([double]$z.CurrentTemperature / 10.0) - 273.15, 1) }
+                    }
+                }
+            }
+        }
+    }
+
+    if (([DateTime]::UtcNow - $lastDrivesAt).TotalSeconds -ge 15) {
+        $lastDrivesAt = [DateTime]::UtcNow
+        $newDrives = @()
+        $disks = Get-PhysicalDisk -ErrorAction SilentlyContinue
+        if ($disks) {
+            foreach ($d in $disks) {
+                $rc = $d | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
+                if ($rc -and $null -ne $rc.Temperature -and $rc.Temperature -gt 0) {
+                    $newDrives += @{ name = [string]$d.FriendlyName; temp = [double]$rc.Temperature }
+                }
+            }
+        }
+        $cachedDrives = $newDrives
+    }
+
+    $out = @{
+        wmiSource = $wmiSource
+        wmiHardware = $wmiHardware
+        wmiSensors = $wmiSensors
+        d3dkmtGpuTemps = $d3dTemps
+        thermalZones = $tzList
+        drives = $cachedDrives
+    }
+    [Console]::Out.WriteLine(($out | ConvertTo-Json -Compress -Depth 4))
+    [Console]::Out.Flush()
+}
+`;
+
+function settleWinWorkerPending(err, value = null) {
+  if (!winWorkerPending) return;
+  const pending = winWorkerPending;
+  winWorkerPending = null;
+  if (pending.timer) {
+    clearTimeout(pending.timer);
+  }
+  if (err) {
+    pending.reject(err);
+  } else {
+    pending.resolve(value);
+  }
+}
+
+function stopSensors() {
+  settleWinWorkerPending(new Error('Sensor worker stopped'));
+  winWorkerBuffer = '';
+  if (winWorker) {
+    const child = winWorker;
+    winWorker = null;
+    try {
+      if (child.stdin && !child.stdin.destroyed) {
+        child.stdin.write('QUIT\n');
+        child.stdin.end();
+      }
+    } catch {
+      // Ignore write failure on shutdown
+    }
+    try {
+      child.kill();
+    } catch {
+      // Already exited
+    }
+  }
+}
+
+function ensureWinSensorWorker() {
+  if (winWorker && !winWorker.killed) return winWorker;
+  const encoded = Buffer.from(WIN_SENSOR_WORKER_SCRIPT, 'utf16le').toString('base64');
+  const child = spawn(
+    'powershell.exe',
+    ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+    {
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'ignore'],
+    }
+  );
+  winWorker = child;
+  winWorkerBuffer = '';
+
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    winWorkerBuffer += chunk;
+    const nlIndex = winWorkerBuffer.indexOf('\n');
+    if (nlIndex === -1) return;
+    const line = winWorkerBuffer.slice(0, nlIndex).trim();
+    winWorkerBuffer = winWorkerBuffer.slice(nlIndex + 1);
+    if (!line) return;
+    try {
+      settleWinWorkerPending(null, JSON.parse(line));
+    } catch (err) {
+      settleWinWorkerPending(err);
+    }
+  });
+
+  const handleExit = () => {
+    if (winWorker === child) {
+      winWorker = null;
+      winWorkerBuffer = '';
+    }
+    settleWinWorkerPending(new Error('Windows sensor worker exited'));
+  };
+  child.on('exit', handleExit);
+  child.on('error', handleExit);
+
+  return child;
+}
+
+function readWindowsNativeSensors() {
+  if (winWorkerPending) {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    let child = null;
+    try {
+      child = ensureWinSensorWorker();
+    } catch {
+      resolve(null);
+      return;
+    }
+    const timer = setTimeout(() => {
+      settleWinWorkerPending(null, null);
+    }, WIN_POLL_TIMEOUT_MS);
+    if (typeof timer.unref === 'function') {
+      timer.unref();
+    }
+    winWorkerPending = {
+      timer,
+      resolve,
+      reject: () => resolve(null),
+    };
+    try {
+      child.stdin.write('POLL\n');
+    } catch {
+      settleWinWorkerPending(null, null);
+    }
+  });
+}
+
 async function readLibreHardwareMonitor(url = 'http://localhost:8085/data.json') {
-  const res = await fetch(url, { signal: AbortSignal.timeout(800) });
-  if (!res.ok) throw new Error(`LHM HTTP ${res.status}`);
-  const data = await res.json();
-  return parseLhmJson(data);
+  if (Date.now() < lhmHttpSkipUntil) {
+    throw new Error('LHM HTTP cooldown');
+  }
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(500) });
+    if (!res.ok) throw new Error(`LHM HTTP ${res.status}`);
+    const data = await res.json();
+    return parseLhmJson(data);
+  } catch (err) {
+    lhmHttpSkipUntil = Date.now() + LHM_HTTP_COOLDOWN_MS;
+    throw err;
+  }
 }
 
 async function readSystemInformation() {
@@ -468,41 +1050,41 @@ async function getTemperatures() {
     }
 
     if (process.platform === 'win32') {
-      let siResult = emptyReading();
+      const [lhmRes, nativePayload, nvidiaRes] = await Promise.all([
+        readLibreHardwareMonitor().catch(() => null),
+        readWindowsNativeSensors().catch(() => null),
+        readNvidiaSmi().catch(() => null),
+      ]);
+
+      const nativeResult = parseWindowsNativePayload(nativePayload, nvidiaRes);
+      if (lhmRes && hasAnyReading(lhmRes)) {
+        return {
+          cpuTemp: lhmRes.cpuTemp !== null ? lhmRes.cpuTemp : nativeResult.cpuTemp,
+          gpuTemp: lhmRes.gpuTemp !== null ? lhmRes.gpuTemp : nativeResult.gpuTemp,
+          memoryTemp:
+            lhmRes.memoryTemp !== null ? lhmRes.memoryTemp : nativeResult.memoryTemp,
+          drives: lhmRes.drives.length > 0 ? lhmRes.drives : nativeResult.drives,
+          extras: lhmRes.extras.length > 0 ? lhmRes.extras : nativeResult.extras,
+          source: 'lhm',
+          updatedAt: Date.now(),
+        };
+      }
+
+      if (hasAnyReading(nativeResult)) {
+        return nativeResult;
+      }
+
       try {
-        siResult = await readSystemInformation();
+        const siResult = await readSystemInformation();
+        if (hasAnyReading(siResult)) return siResult;
       } catch {
-        siResult = emptyReading();
+        // fall through to unavailable
       }
 
-      if (siResult.cpuTemp === null || siResult.gpuTemp === null || siResult.memoryTemp === null) {
-        try {
-          const lhm = await readLibreHardwareMonitor();
-          if (hasAnyReading(lhm)) {
-            return {
-              cpuTemp: siResult.cpuTemp !== null ? siResult.cpuTemp : lhm.cpuTemp,
-              gpuTemp: siResult.gpuTemp !== null ? siResult.gpuTemp : lhm.gpuTemp,
-              memoryTemp: siResult.memoryTemp !== null ? siResult.memoryTemp : lhm.memoryTemp,
-              drives: siResult.drives.length > 0 ? siResult.drives : lhm.drives,
-              extras: lhm.extras.length > 0 ? lhm.extras : siResult.extras,
-              source: 'lhm',
-              updatedAt: Date.now(),
-            };
-          }
-        } catch {
-          // LHM not running; return systeminformation result
-        }
-      }
-
-      return hasAnyReading(siResult) ? siResult : emptyReading();
-    }
-
-    try {
-      const siResult = await readSystemInformation();
-      return hasAnyReading(siResult) ? siResult : emptyReading();
-    } catch {
       return emptyReading();
     }
+
+    return emptyReading();
   } catch {
     return emptyReading();
   }
@@ -510,7 +1092,10 @@ async function getTemperatures() {
 
 module.exports = {
   getTemperatures,
+  stopSensors,
   parseSensorsJson,
   readLinuxHwmon,
   parseLhmJson,
+  parseNvidiaSmiCsv,
+  parseWindowsNativePayload,
 };

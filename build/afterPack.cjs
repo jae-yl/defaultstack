@@ -5,8 +5,8 @@ const { execFileSync } = require('child_process');
 exports.default = async function afterPack(context) {
   const { appOutDir, electronPlatformName } = context || {};
 
-  // Widevine VMP signing is only needed for Windows and macOS packages.
-  if (electronPlatformName !== 'win32' && electronPlatformName !== 'darwin') {
+  // Widevine VMP signing is only needed for Windows packages.
+  if (electronPlatformName !== 'win32') {
     return;
   }
 

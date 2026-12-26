@@ -6,7 +6,6 @@ const {
   normalizeArtUrl,
   findSpotifyMprisService,
   parseBusctlMprisPayload,
-  parseMacOsSpotifyJson,
   parseWindowsSmtcJson,
 } = require('../electron/spotify-local');
 
@@ -96,41 +95,6 @@ test('parseBusctlMprisPayload normalizes full MPRIS GetAll response', () => {
     shuffleState: true,
     repeatState: 'context',
     volumePercent: 72,
-    deviceName: 'Spotify Desktop',
-  });
-});
-
-test('parseMacOsSpotifyJson handles running and stopped states', () => {
-  const stopped = parseMacOsSpotifyJson({ running: false });
-  assert.equal(stopped.running, false);
-  assert.equal(stopped.playback, null);
-
-  const running = parseMacOsSpotifyJson({
-    running: true,
-    playerState: 'playing',
-    shuffling: false,
-    repeating: true,
-    soundVolume: 85,
-    playerPosition: 42.5,
-    trackName: 'Resonance',
-    artists: 'HOME',
-    albumName: 'Odyssey',
-    albumArt: 'https://i.scdn.co/image/abc123',
-    durationMs: 212000,
-    trackId: 'spotify:track:xyz',
-  });
-  assert.equal(running.running, true);
-  assert.deepEqual(running.playback, {
-    isPlaying: true,
-    trackName: 'Resonance',
-    artists: 'HOME',
-    albumName: 'Odyssey',
-    albumArt: 'https://i.scdn.co/image/abc123',
-    progressMs: 42500,
-    durationMs: 212000,
-    shuffleState: false,
-    repeatState: 'context',
-    volumePercent: 85,
     deviceName: 'Spotify Desktop',
   });
 });

@@ -12,6 +12,7 @@ const state = ref({
   redirectUri: 'http://127.0.0.1:43821/callback',
   storageEncrypted: false,
   builtInDeviceId: '',
+  savedVolumePercent: 30,
   playback: null,
   devices: [],
   noActiveDevice: false,
@@ -26,12 +27,31 @@ const copied = ref(false);
 const localProgressMs = ref(0);
 const isSeeking = ref(false);
 
-// Accurate, jitter-free volume state
-const volumeDraft = ref(70);
-const lastNonZeroVolume = ref(70);
+// Accurate, jitter-free volume state (restored from saved settings on startup)
+const volumeDraft = ref(30);
+const lastNonZeroVolume = ref(30);
 const isAdjustingVolume = ref(false);
+let hasAppliedSavedVolume = false;
 let volumeLockUntil = 0;
 let volumeTimeout = null;
+let volumeSaveTimer = null;
+
+function persistVolume(percent, immediate = false) {
+  const api = window.electronAPI?.spotify;
+  if (!api || typeof api.saveVolume !== 'function') return;
+  if (volumeSaveTimer) {
+    clearTimeout(volumeSaveTimer);
+    volumeSaveTimer = null;
+  }
+  if (immediate) {
+    api.saveVolume(percent);
+  } else {
+    volumeSaveTimer = setTimeout(() => {
+      volumeSaveTimer = null;
+      api.saveVolume(percent);
+    }, 250);
+  }
+}
 
 // Built-in Spotify Web Playback SDK state
 const sdkStatus = ref('idle'); // 'idle' | 'loading' | 'ready' | 'error'
@@ -244,6 +264,14 @@ function applyState(next) {
   if (!clientIdInput.value && next.clientId) {
     clientIdInput.value = next.clientId;
   }
+  if (!hasAppliedSavedVolume && typeof next.savedVolumePercent === 'number') {
+    hasAppliedSavedVolume = true;
+    volumeDraft.value = next.savedVolumePercent;
+    if (next.savedVolumePercent > 0) {
+      lastNonZeroVolume.value = next.savedVolumePercent;
+    }
+    volumeLockUntil = Date.now() + 3000;
+  }
   if (next.playback) {
     if (!isSeeking.value) {
       localProgressMs.value = Number(next.playback.progressMs || 0);
@@ -359,17 +387,9 @@ async function ensureSdkPlayer() {
       if (typeof api.registerDevice === 'function') {
         api.registerDevice(device_id);
       }
-      if (typeof player.getVolume === 'function') {
-        player
-          .getVolume()
-          .then((vol) => {
-            if (typeof vol === 'number' && !isAdjustingVolume.value) {
-              const pct = Math.round(vol * 100);
-              volumeDraft.value = pct;
-              if (pct > 0) lastNonZeroVolume.value = pct;
-            }
-          })
-          .catch(() => {});
+      volumeLockUntil = Date.now() + 3000;
+      if (typeof player.setVolume === 'function') {
+        player.setVolume(volumeDraft.value / 100).catch(() => {});
       }
     });
 
@@ -417,7 +437,7 @@ async function ensureSdkPlayer() {
                 durationMs: Number(sdkState.duration || track.duration_ms || 0),
                 shuffleState: Boolean(sdkState.shuffle),
                 repeatState: repeatMode,
-                volumePercent: isAdjustingVolume.value ? volumeDraft.value : null,
+                volumePercent: volumeDraft.value,
               }
             : null
         );
@@ -524,6 +544,13 @@ onUnmounted(() => {
   if (volumeTimeout) {
     clearTimeout(volumeTimeout);
     volumeTimeout = null;
+  }
+  if (volumeSaveTimer) {
+    clearTimeout(volumeSaveTimer);
+    volumeSaveTimer = null;
+  }
+  if (window.electronAPI?.spotify?.saveVolume) {
+    window.electronAPI.spotify.saveVolume(volumeDraft.value);
   }
   if (searchTimer) {
     clearTimeout(searchTimer);
@@ -914,6 +941,7 @@ function applyVolumePercent(percent, immediate = false) {
   if (clamped > 0) {
     lastNonZeroVolume.value = clamped;
   }
+  persistVolume(clamped, immediate);
 
   if (isBuiltInActive.value && sdkPlayer && typeof sdkPlayer.setVolume === 'function') {
     sdkPlayer.setVolume(clamped / 100).catch(() => {});
@@ -949,7 +977,7 @@ function toggleMute() {
   if (volumeDraft.value > 0) {
     applyVolumePercent(0, true);
   } else {
-    applyVolumePercent(lastNonZeroVolume.value || 70, true);
+    applyVolumePercent(lastNonZeroVolume.value || 30, true);
   }
 }
 </script>

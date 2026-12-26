@@ -13,8 +13,7 @@
     "dist": "vite build && electron-builder",
     "dist:dir": "vite build && electron-builder --dir",
     "dist:linux": "vite build && electron-builder --linux",
-    "dist:win": "vite build && electron-builder --win",
-    "dist:mac": "vite build && electron-builder --mac"
+    "dist:win": "vite build && electron-builder --win"
   },
   "dependencies": {
     "systeminformation": "^5.23.0",
@@ -67,15 +66,6 @@
         }
       ],
       "category": "Network"
-    },
-    "mac": {
-      "target": [
-        {
-          "target": "dmg",
-          "arch": ["arm64", "x64"]
-        }
-      ],
-      "category": "public.app-category.social-networking"
     }
   }
 }

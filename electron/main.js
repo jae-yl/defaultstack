@@ -15,7 +15,7 @@ const {
   session,
   shell,
 } = require('electron');
-const { getTemperatures } = require('./sensors');
+const { getTemperatures, stopSensors } = require('./sensors');
 const { createSpotifyController } = require('./spotify');
 const { createJamController } = require('./jam');
 const {
@@ -493,6 +493,7 @@ function runShutdownCleanup() {
     discordPeriodicFlushTimer = null;
   }
   stopTempsPolling();
+  stopSensors();
   if (rendererServer) {
     try {
       rendererServer.close();
@@ -846,8 +847,7 @@ function configureDiscordSession() {
           }
           done({});
         }
-      },
-      { useSystemPicker: true }
+      }
     );
   }
 
@@ -1060,6 +1060,12 @@ function registerIpcHandlers() {
   ipcMain.on('spotify:sync-sdk-state', (_event, snapshot) => {
     if (spotifyController && typeof spotifyController.updateLocalPlayback === 'function') {
       spotifyController.updateLocalPlayback(snapshot);
+    }
+  });
+
+  ipcMain.on('spotify:save-volume', (_event, percent) => {
+    if (spotifyController && typeof spotifyController.setSavedVolume === 'function') {
+      spotifyController.setSavedVolume(percent);
     }
   });
 
@@ -1324,6 +1330,14 @@ app.whenReady().then(async () => {
   await startLocalRendererServer();
 
   spotifyController = createSpotifyController({
+    loadVolume() {
+      const saved = loadSettings(getSettingsPath());
+      return saved && typeof saved.spotifyVolume === 'number' ? saved.spotifyVolume : null;
+    },
+    saveVolume(spotifyVolume) {
+      const existing = loadSettings(getSettingsPath());
+      saveSettings(getSettingsPath(), { ...existing, spotifyVolume });
+    },
     onStateChange(state) {
       sendToView(spotifyView, 'spotify:state-update', state);
     },
@@ -1348,12 +1362,6 @@ app.whenReady().then(async () => {
 
   registerIpcHandlers();
   createWindow();
-
-  app.on('activate', () => {
-    if (BaseWindow.getAllWindows().length === 0) {
-      createWindow();
-    }
-  });
 });
 
 app.on('before-quit', (event) => {
@@ -1382,7 +1390,5 @@ app.on('window-all-closed', () => {
   if (isClosingGracefully && !hasFlushedOnQuit) {
     return;
   }
-  if (process.platform !== 'darwin') {
-    app.quit();
-  }
+  app.quit();
 });

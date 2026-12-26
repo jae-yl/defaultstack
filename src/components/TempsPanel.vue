@@ -183,7 +183,11 @@ function categoryDotClass(category) {
     <div class="panel-body">
       <section class="hero-grid">
         <!-- CPU Card -->
-        <article class="hero-card" :class="`level-${getLevel(temps.cpuTemp)}`">
+        <article
+          class="hero-card"
+          :class="`level-${getLevel(temps.cpuTemp)}`"
+          :title="temps.cpuTemp === null ? 'If CPU reads N/A on Windows, run LibreHardwareMonitor or FanControl for motherboard CPU sensors' : ''"
+        >
           <div class="card-top">
             <span class="card-label">CPU</span>
             <span class="level-badge" :class="`badge-${getLevel(temps.cpuTemp)}`">
