@@ -6,6 +6,7 @@ const {
   serializeAuthRecord,
   deserializeAuthRecord,
   pickTargetDeviceId,
+  extractSpotifyTrackId,
   mapPlaybackPayload,
   mapDevicesPayload,
   mapPlaylistsPayload,
@@ -272,7 +273,33 @@ test('pickTargetDeviceId prioritizes forced > active > builtIn > devices', () =>
   );
   assert.equal(pickTargetDeviceId({ devices }), 'speaker');
   assert.equal(pickTargetDeviceId({ devices: [{ id: 'only', isActive: false }] }), 'only');
+  assert.equal(
+    pickTargetDeviceId({
+      devices: [
+        { id: 'phone', name: 'Phone', isActive: false },
+        { id: 'web', name: 'Web Player (Chrome)', isActive: false },
+      ],
+    }),
+    'web'
+  );
   assert.equal(pickTargetDeviceId({}), '');
+});
+
+test('extractSpotifyTrackId parses Spotify URLs and URIs safely', () => {
+  assert.equal(
+    extractSpotifyTrackId('https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC?si=abc123'),
+    '4uLU6hMCjMI75M1A2tKUQC'
+  );
+  assert.equal(
+    extractSpotifyTrackId('https://open.spotify.com/intl-en/track/4uLU6hMCjMI75M1A2tKUQC'),
+    '4uLU6hMCjMI75M1A2tKUQC'
+  );
+  assert.equal(
+    extractSpotifyTrackId('spotify:track:4uLU6hMCjMI75M1A2tKUQC'),
+    '4uLU6hMCjMI75M1A2tKUQC'
+  );
+  assert.equal(extractSpotifyTrackId('not a spotify link'), '');
+  assert.equal(extractSpotifyTrackId(''), '');
 });
 
 test('reconcileUserQueue highlights only FIFO user-added tracks at the front', () => {

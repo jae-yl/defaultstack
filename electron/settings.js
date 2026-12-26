@@ -310,6 +310,24 @@ function normalizeSpotifyVolume(value, fallback = DEFAULT_SPOTIFY_VOLUME) {
   return Math.max(0, Math.min(100, Math.round(num)));
 }
 
+function isSpotifyOrigin(originOrUrl) {
+  if (typeof originOrUrl !== 'string' || !originOrUrl.trim()) return false;
+  const normalized = originOrUrl.trim().replace(/^blob:/i, '');
+  try {
+    const parsed = new URL(normalized);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'spotify.com' ||
+      host.endsWith('.spotify.com') ||
+      host === 'scdn.co' ||
+      host.endsWith('.scdn.co')
+    );
+  } catch {
+    return false;
+  }
+}
+
 module.exports = {
   DEFAULT_PANEL_RATIOS,
   DEFAULT_MIN_PANEL_PX,
@@ -323,5 +341,6 @@ module.exports = {
   computePanelBounds,
   normalizeSpotifyVolume,
   isDiscordOrigin,
+  isSpotifyOrigin,
   shouldGrantDiscordPermission,
 };

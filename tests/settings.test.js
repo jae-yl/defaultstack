@@ -17,6 +17,7 @@ const {
   computePanelBounds,
   normalizeSpotifyVolume,
   isDiscordOrigin,
+  isSpotifyOrigin,
   shouldGrantDiscordPermission,
 } = require('../electron/settings');
 
@@ -203,6 +204,17 @@ test('isDiscordOrigin accepts HTTPS Discord domains and blob origins', () => {
   assert.equal(isDiscordOrigin('https://discord.com.evil.example'), false);
   assert.equal(isDiscordOrigin(''), false);
   assert.equal(isDiscordOrigin('not-a-url'), false);
+});
+
+test('isSpotifyOrigin accepts HTTPS Spotify and scdn domains and blob origins', () => {
+  assert.equal(isSpotifyOrigin('https://open.spotify.com/'), true);
+  assert.equal(isSpotifyOrigin('https://accounts.spotify.com/authorize'), true);
+  assert.equal(isSpotifyOrigin('https://sdk.scdn.co/spotify-player.js'), true);
+  assert.equal(isSpotifyOrigin('blob:https://open.spotify.com/abc-123'), true);
+  assert.equal(isSpotifyOrigin('http://open.spotify.com/'), false);
+  assert.equal(isSpotifyOrigin('https://evil-spotify.com/'), false);
+  assert.equal(isSpotifyOrigin('https://spotify.com.evil.example/'), false);
+  assert.equal(isSpotifyOrigin(''), false);
 });
 
 test('shouldGrantDiscordPermission handles Electron 45 securityOrigin and empty internal media checks', () => {

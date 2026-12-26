@@ -410,6 +410,16 @@ async function deserializeAuthRecord(rawObj, safeStorageApi) {
   };
 }
 
+function extractSpotifyTrackId(input) {
+  const raw = String(input || '').trim();
+  if (!raw) return '';
+  const uriMatch = raw.match(/^spotify:track:([a-zA-Z0-9]+)$/);
+  if (uriMatch) return uriMatch[1];
+  const urlMatch = raw.match(/open\.spotify\.com\/(?:intl-[a-z-]+\/)?track\/([a-zA-Z0-9]+)/i);
+  if (urlMatch) return urlMatch[1];
+  return '';
+}
+
 function pickTargetDeviceId({
   forcedDeviceId = '',
   activeDeviceId = '',
@@ -422,6 +432,8 @@ function pickTargetDeviceId({
   if (Array.isArray(devices) && devices.length > 0) {
     const active = devices.find((d) => d && d.isActive && d.id);
     if (active) return String(active.id);
+    const webPlayer = devices.find((d) => d && d.id && /web player/i.test(String(d.name || '')));
+    if (webPlayer) return String(webPlayer.id);
     const first = devices.find((d) => d && d.id);
     if (first) return String(first.id);
   }
@@ -506,6 +518,8 @@ function createSpotifyController({ onStateChange, loadVolume, saveVolume } = {})
   let devices = [];
   let builtInDeviceId = '';
   let profileCache = null;
+  let playlistsCache = null;
+  const playlistTracksCache = new Map();
   let likedTrackCache = { trackId: '', isLiked: false };
   let userQueuedEntries = [];
   let rateLimitedUntil = 0;
@@ -1066,7 +1080,6 @@ function createSpotifyController({ onStateChange, loadVolume, saveVolume } = {})
 
           cleanupAuthServer();
           error = '';
-          startPolling();
           emitState();
           resolve(getState());
         } catch (err) {
@@ -1134,6 +1147,8 @@ function createSpotifyController({ onStateChange, loadVolume, saveVolume } = {})
     devices = [];
     builtInDeviceId = '';
     profileCache = null;
+    playlistsCache = null;
+    playlistTracksCache.clear();
     likedTrackCache = { trackId: '', isLiked: false };
     userQueuedEntries = [];
     rateLimitedUntil = 0;
@@ -1204,11 +1219,52 @@ function createSpotifyController({ onStateChange, loadVolume, saveVolume } = {})
     return null;
   }
 
-  async function getPlaylists() {
+  async function getPlaybackOnce() {
+    if (!isConnected()) return null;
+    if (Date.now() < rateLimitedUntil) return playback;
+    try {
+      const data = await spotifyRequest('/me/player');
+      const mapped = mapPlaybackPayload(data);
+      playback = mapped;
+      error = '';
+      emitState();
+      return playback;
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+      emitState();
+      return playback;
+    }
+  }
+
+  async function getTrackById(trackId) {
+    if (!isConnected()) {
+      return { track: null, error: 'Connect Spotify API for Jam first.' };
+    }
+    const id = extractSpotifyTrackId(trackId) || String(trackId || '').trim();
+    if (!id) return { track: null, error: 'Invalid Spotify track link or ID.' };
+    try {
+      const data = await spotifyRequest(`/tracks/${encodeURIComponent(id)}`);
+      const track = mapTrackItem(data);
+      if (!track) return { track: null, error: 'Track not found.' };
+      return { track, error: '' };
+    } catch (err) {
+      return {
+        track: null,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async function getPlaylists(force = false) {
     if (!isConnected()) return { playlists: [], error: 'Not connected to Spotify.' };
+    if (!force && Array.isArray(playlistsCache)) {
+      return { playlists: playlistsCache, error: '' };
+    }
     try {
       const data = await spotifyRequest('/me/playlists?limit=50');
-      return { playlists: mapPlaylistsPayload(data), error: '' };
+      const mapped = mapPlaylistsPayload(data);
+      playlistsCache = mapped;
+      return { playlists: mapped, error: '' };
     } catch (err) {
       return {
         playlists: [],
@@ -1217,17 +1273,22 @@ function createSpotifyController({ onStateChange, loadVolume, saveVolume } = {})
     }
   }
 
-  async function getPlaylistTracks(playlistId) {
+  async function getPlaylistTracks(playlistId, force = false) {
     if (!isConnected()) return { tracks: [], error: 'Not connected to Spotify.' };
     const id = String(playlistId || '').trim();
     if (!id) return { tracks: [], error: 'Missing playlist ID.' };
+    if (!force && playlistTracksCache.has(id)) {
+      return { tracks: playlistTracksCache.get(id), forbidden: false, error: '' };
+    }
     try {
       const endpoint =
         id === '__liked__'
           ? '/me/tracks?limit=40'
           : `/playlists/${encodeURIComponent(id)}/items?limit=40`;
       const data = await spotifyRequest(endpoint);
-      return { tracks: mapPlaylistTracksPayload(data), forbidden: false, error: '' };
+      const mapped = mapPlaylistTracksPayload(data);
+      playlistTracksCache.set(id, mapped);
+      return { tracks: mapped, forbidden: false, error: '' };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (/Spotify API 403\b/i.test(message)) {
@@ -1542,19 +1603,51 @@ function createSpotifyController({ onStateChange, loadVolume, saveVolume } = {})
       }
     }
 
-    if (
-      !commandError &&
-      action !== 'transfer' &&
-      builtInDeviceId &&
-      Date.now() - lastSdkStateAt < 5_000
-    ) {
-      return getState();
+    // Optimistic local state update to avoid firing an extra GET /me/player call
+    // after every Jam command.
+    if (!commandError) {
+      if (action === 'pause' && playback) {
+        playback = { ...playback, isPlaying: false };
+      } else if (action === 'play' && playback) {
+        playback = { ...playback, isPlaying: true };
+      } else if (action === 'seek' && playback && Number.isFinite(Number(payload && payload.positionMs))) {
+        playback = {
+          ...playback,
+          progressMs: Math.max(0, Math.round(Number(payload.positionMs))),
+        };
+      } else if (action === 'play-track') {
+        const uri = Array.isArray(payload && payload.uris)
+          ? String(payload.uris[0] || '')
+          : String((payload && payload.uri) || '');
+        if (uri) {
+          playback = {
+            ...(playback || {
+              trackId: '',
+              trackName: '',
+              artists: '',
+              albumName: '',
+              albumArt: '',
+              durationMs: 0,
+              shuffleState: false,
+              repeatState: 'off',
+              volumePercent: null,
+              deviceName: '',
+              deviceId: '',
+              isLiked: false,
+            }),
+            isPlaying: true,
+            trackUri: uri,
+            progressMs:
+              typeof (payload && payload.positionMs) === 'number' &&
+              Number.isFinite(payload.positionMs)
+                ? Math.max(0, Math.round(payload.positionMs))
+                : 0,
+          };
+        }
+      }
     }
 
-    await refreshPlayback({
-      forceDevices: action === 'transfer' || Boolean(commandError),
-      preserveError: Boolean(commandError),
-    });
+    emitState();
     return getState();
   }
 
@@ -1583,6 +1676,8 @@ function createSpotifyController({ onStateChange, loadVolume, saveVolume } = {})
     updateLocalPlayback,
     setSavedVolume,
     getProfile,
+    getPlaybackOnce,
+    getTrackById,
     getPlaylists,
     getPlaylistTracks,
     search,
@@ -1597,6 +1692,7 @@ function createSpotifyController({ onStateChange, loadVolume, saveVolume } = {})
 module.exports = {
   createSpotifyController,
   pickTargetDeviceId,
+  extractSpotifyTrackId,
   mapTrackItem,
   mapPlaybackPayload,
   mapDevicesPayload,

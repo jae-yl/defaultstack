@@ -28,6 +28,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
   spotify: {
     getState: () => ipcRenderer.invoke('spotify:get-state'),
+    setTab: (tab) => ipcRenderer.invoke('spotify:set-tab', tab),
+    webAction: (action) => ipcRenderer.invoke('spotify:web-action', action),
+    getCurrentTrack: () => ipcRenderer.invoke('spotify:get-current-track'),
+    getTrackById: (trackId) => ipcRenderer.invoke('spotify:get-track-by-id', trackId),
     launch: () => ipcRenderer.invoke('spotify:launch'),
     connect: (clientId) => ipcRenderer.invoke('spotify:connect', clientId),
     disconnect: () => ipcRenderer.invoke('spotify:disconnect'),

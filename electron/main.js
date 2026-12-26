@@ -27,6 +27,7 @@ const {
   adjustRatiosFromDivider,
   computePanelBounds,
   isDiscordOrigin,
+  isSpotifyOrigin,
   shouldGrantDiscordPermission,
 } = require('./settings');
 
@@ -40,6 +41,23 @@ const DISCORD_CLOSE_WAIT_MAX_MS = 600;
 const DISCORD_STORAGE_SETTLE_MS = 350;
 const DISCORD_URL = 'https://discord.com/app';
 const DISCORD_PARTITION = 'persist:discord';
+const SPOTIFY_URL = 'https://open.spotify.com';
+const SPOTIFY_PARTITION = 'persist:spotify';
+const SPOTIFY_BAR_HEIGHT = 30;
+const DEFAULT_SPOTIFY_ZOOM = 0.85;
+const ALLOWED_SPOTIFY_PERMISSIONS = new Set([
+  'mediaKeySystem',
+  'media',
+  'audioCapture',
+  'speaker-selection',
+  'notifications',
+  'clipboard-read',
+  'clipboard-sanitized-write',
+  'fullscreen',
+  'persistent-storage',
+  'storage-access',
+  'top-level-storage-access',
+]);
 const RENDERER_PORT = 43822;
 const DIVIDER_HEIGHT = 10;
 const ALLOWED_DISCORD_PERMISSIONS = new Set([
@@ -160,6 +178,11 @@ let chromeView = null;
 let discordView = null;
 let discordSession = null;
 let spotifyView = null;
+let spotifyWebView = null;
+let spotifySession = null;
+let spotifyFlushTimer = null;
+let activeSpotifyTab = 'spotify';
+let spotifyZoomFactor = DEFAULT_SPOTIFY_ZOOM;
 let tempsView = null;
 let isDraggingDivider = false;
 let tempsTimer = null;
@@ -488,6 +511,10 @@ function runShutdownCleanup() {
     clearTimeout(discordFlushTimer);
     discordFlushTimer = null;
   }
+  if (spotifyFlushTimer) {
+    clearTimeout(spotifyFlushTimer);
+    spotifyFlushTimer = null;
+  }
   if (discordPeriodicFlushTimer) {
     clearInterval(discordPeriodicFlushTimer);
     discordPeriodicFlushTimer = null;
@@ -675,7 +702,10 @@ function gracefulShutdown() {
       }
     }
 
-    await flushDiscordSession({ settleMs: DISCORD_STORAGE_SETTLE_MS });
+    await Promise.all([
+      flushDiscordSession({ settleMs: DISCORD_STORAGE_SETTLE_MS }),
+      flushSpotifySession(),
+    ]);
 
     hasFlushedOnQuit = true;
     allowWindowClose = true;
@@ -691,6 +721,100 @@ function gracefulShutdown() {
   })();
 
   return shutdownPromise;
+}
+
+function isSpotifyAuthPopupUrl(url) {
+  if (typeof url !== 'string' || !url.trim()) return false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'spotify.com' ||
+      host.endsWith('.spotify.com') ||
+      host === 'accounts.google.com' ||
+      host === 'appleid.apple.com' ||
+      host === 'facebook.com' ||
+      host.endsWith('.facebook.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function flushSpotifySession() {
+  if (!spotifySession) return;
+  try {
+    spotifySession.flushStorageData();
+  } catch {
+    // Non-fatal
+  }
+  try {
+    await Promise.race([
+      spotifySession.cookies.flushStore().catch(() => {}),
+      sleep(1500),
+    ]);
+  } catch {
+    // Non-fatal
+  }
+}
+
+function scheduleFlushSpotifySession() {
+  if (spotifyFlushTimer) {
+    clearTimeout(spotifyFlushTimer);
+  }
+  spotifyFlushTimer = setTimeout(() => {
+    spotifyFlushTimer = null;
+    flushSpotifySession();
+  }, DISCORD_FLUSH_DEBOUNCE_MS);
+}
+
+function configureSpotifySession() {
+  if (spotifySession) return spotifySession;
+  spotifySession = session.fromPartition(SPOTIFY_PARTITION);
+
+  const cleanUserAgent = spotifySession
+    .getUserAgent()
+    .replace(/\s(?:defaultstack|Electron)\/[^\s]+/gi, '');
+  spotifySession.setUserAgent(cleanUserAgent);
+
+  spotifySession.cookies.on('changed', () => {
+    scheduleFlushSpotifySession();
+  });
+
+  spotifySession.setPermissionCheckHandler(
+    (webContents, permission, requestingOrigin, details) => {
+      if (!ALLOWED_SPOTIFY_PERMISSIONS.has(permission)) return false;
+      const candidates = [
+        details && details.securityOrigin,
+        details && details.requestingUrl,
+        details && details.embeddingOrigin,
+        requestingOrigin,
+        webContents && webContents.getURL ? webContents.getURL() : '',
+      ].filter((c) => typeof c === 'string' && c.trim().length > 0);
+      if (candidates.length === 0) {
+        return permission === 'mediaKeySystem' || permission === 'media' || permission === 'audioCapture';
+      }
+      return candidates.some((origin) => isSpotifyOrigin(origin));
+    }
+  );
+
+  spotifySession.setPermissionRequestHandler(
+    (webContents, permission, callback, details) => {
+      if (!ALLOWED_SPOTIFY_PERMISSIONS.has(permission)) {
+        callback(false);
+        return;
+      }
+      const candidates = [
+        details && details.securityOrigin,
+        details && details.requestingUrl,
+        webContents && webContents.getURL ? webContents.getURL() : '',
+      ].filter((c) => typeof c === 'string' && c.trim().length > 0);
+      callback(candidates.length === 0 || candidates.some((origin) => isSpotifyOrigin(origin)));
+    }
+  );
+
+  return spotifySession;
 }
 
 function scheduleFlushDiscordSession() {
@@ -719,6 +843,7 @@ function configureDiscordSession() {
   if (!discordPeriodicFlushTimer) {
     discordPeriodicFlushTimer = setInterval(() => {
       flushDiscordSession();
+      flushSpotifySession();
     }, DISCORD_PERIODIC_FLUSH_MS);
     if (typeof discordPeriodicFlushTimer.unref === 'function') {
       discordPeriodicFlushTimer.unref();
@@ -896,13 +1021,39 @@ function layoutViews() {
   if (discordView) {
     discordView.setBounds(panels.discord);
   }
-  if (spotifyView) {
-    spotifyView.setBounds({
-      x: 0,
-      y: panels.spotify.y + DIVIDER_HEIGHT,
-      width,
-      height: Math.max(0, panels.spotify.height - DIVIDER_HEIGHT),
-    });
+  const spotTop = panels.spotify.y + DIVIDER_HEIGHT;
+  const spotHeight = Math.max(0, panels.spotify.height - DIVIDER_HEIGHT);
+  if (activeSpotifyTab === 'jam') {
+    if (spotifyWebView) {
+      spotifyWebView.setVisible(false);
+    }
+    if (spotifyView) {
+      spotifyView.setBounds({
+        x: 0,
+        y: spotTop,
+        width,
+        height: spotHeight,
+      });
+    }
+  } else {
+    const barH = Math.min(SPOTIFY_BAR_HEIGHT, spotHeight);
+    if (spotifyView) {
+      spotifyView.setBounds({
+        x: 0,
+        y: spotTop,
+        width,
+        height: barH,
+      });
+    }
+    if (spotifyWebView) {
+      spotifyWebView.setVisible(true);
+      spotifyWebView.setBounds({
+        x: 0,
+        y: spotTop + barH,
+        width,
+        height: Math.max(0, spotHeight - barH),
+      });
+    }
   }
   if (tempsView) {
     tempsView.setBounds({
@@ -1031,6 +1182,50 @@ function registerIpcHandlers() {
 
   ipcMain.handle('spotify:get-state', () => {
     return spotifyController ? spotifyController.getState() : null;
+  });
+
+  ipcMain.handle('spotify:set-tab', (_event, tab) => {
+    activeSpotifyTab = tab === 'jam' ? 'jam' : 'spotify';
+    layoutViews();
+    return activeSpotifyTab;
+  });
+
+  ipcMain.handle('spotify:web-action', (_event, action) => {
+    const wc =
+      spotifyWebView && spotifyWebView.webContents && !spotifyWebView.webContents.isDestroyed()
+        ? spotifyWebView.webContents
+        : null;
+    if (wc) {
+      if (action === 'reload') {
+        wc.reload();
+      } else if (action === 'back' && wc.canGoBack()) {
+        wc.goBack();
+      } else if (action === 'zoom-in') {
+        spotifyZoomFactor = Math.min(1.25, Math.round((spotifyZoomFactor + 0.05) * 100) / 100);
+        wc.setZoomFactor(spotifyZoomFactor);
+      } else if (action === 'zoom-out') {
+        spotifyZoomFactor = Math.max(0.6, Math.round((spotifyZoomFactor - 0.05) * 100) / 100);
+        wc.setZoomFactor(spotifyZoomFactor);
+      } else if (action === 'zoom-reset') {
+        spotifyZoomFactor = DEFAULT_SPOTIFY_ZOOM;
+        wc.setZoomFactor(spotifyZoomFactor);
+      }
+    }
+    return { zoomFactor: spotifyZoomFactor };
+  });
+
+  ipcMain.handle('spotify:get-current-track', async () => {
+    if (!spotifyController || typeof spotifyController.getPlaybackOnce !== 'function') {
+      return null;
+    }
+    return spotifyController.getPlaybackOnce();
+  });
+
+  ipcMain.handle('spotify:get-track-by-id', async (_event, trackId) => {
+    if (!spotifyController || typeof spotifyController.getTrackById !== 'function') {
+      return { track: null, error: 'Spotify API controller unavailable.' };
+    }
+    return spotifyController.getTrackById(trackId);
   });
 
   ipcMain.handle('spotify:launch', () => {
@@ -1203,11 +1398,58 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      plugins: true,
       backgroundThrottling: false,
     },
   });
   spotifyView.webContents.setAudioMuted(false);
+
+  const spotifySes = configureSpotifySession();
+  spotifyWebView = new WebContentsView({
+    webPreferences: {
+      session: spotifySes,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      plugins: true,
+      backgroundThrottling: false,
+    },
+  });
+  spotifyWebView.webContents.setUserAgent(spotifySes.getUserAgent());
+  spotifyWebView.webContents.setAudioMuted(false);
+  spotifyWebView.webContents.on('before-input-event', (_event, input) => {
+    if (input.type !== 'keyDown') return;
+    const isToggleDevTools =
+      input.key === 'F12' ||
+      ((input.control || input.meta) && input.shift && input.key.toLowerCase() === 'i');
+    if (isToggleDevTools) {
+      spotifyWebView.webContents.toggleDevTools({ mode: 'detach' });
+    }
+  });
+  spotifyWebView.webContents.setWindowOpenHandler(({ url }) => {
+    try {
+      const parsed = new URL(url);
+      if (isSpotifyAuthPopupUrl(url)) {
+        return { action: 'allow' };
+      }
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        shell.openExternal(url);
+      }
+    } catch {
+      // ignore invalid URL
+    }
+    return { action: 'deny' };
+  });
+  const applySpotifyZoom = () => {
+    if (spotifyWebView && !spotifyWebView.webContents.isDestroyed()) {
+      spotifyWebView.webContents.setZoomFactor(spotifyZoomFactor);
+    }
+  };
+  spotifyWebView.webContents.on('dom-ready', applySpotifyZoom);
+  spotifyWebView.webContents.on('did-finish-load', () => {
+    applySpotifyZoom();
+    scheduleFlushSpotifySession();
+  });
+  spotifyWebView.webContents.on('did-navigate-in-page', scheduleFlushSpotifySession);
 
   tempsView = new WebContentsView({
     webPreferences: {
@@ -1231,6 +1473,7 @@ function createWindow() {
   mainWindow.contentView.addChildView(chromeView);
   mainWindow.contentView.addChildView(discordView);
   mainWindow.contentView.addChildView(spotifyView);
+  mainWindow.contentView.addChildView(spotifyWebView);
   mainWindow.contentView.addChildView(tempsView);
 
   if (isMaximized) {
@@ -1243,6 +1486,7 @@ function createWindow() {
   loadLocalPanel(chromeView, 'chrome');
   discordView.webContents.loadURL(DISCORD_URL);
   loadLocalPanel(spotifyView, 'spotify');
+  spotifyWebView.webContents.loadURL(SPOTIFY_URL);
   loadLocalPanel(tempsView, 'temps');
 
   chromeView.webContents.on('did-finish-load', () => {
@@ -1303,14 +1547,12 @@ function createWindow() {
     chromeView = null;
     discordView = null;
     spotifyView = null;
+    spotifyWebView = null;
     tempsView = null;
     mainWindow = null;
   });
 
   startTempsPolling();
-  if (spotifyController) {
-    spotifyController.startPolling();
-  }
 }
 
 app.whenReady().then(async () => {

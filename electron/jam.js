@@ -7,8 +7,8 @@ const DEFAULT_JAM_SERVER_URL = JAM_SERVER_URL;
 const DEFAULT_JAM_ROOM = JAM_ROOM_ID;
 
 const PING_INTERVAL_MS = 30_000;
-const DRIFT_CHECK_INTERVAL_MS = 8_000;
-const SYNC_COOLDOWN_MS = 4_000;
+const DRIFT_CHECK_INTERVAL_MS = 20_000;
+const SYNC_COOLDOWN_MS = 5_000;
 const MAX_RECONNECT_MS = 10_000;
 
 function normalizeWsUrl(serverUrl, roomId = DEFAULT_JAM_ROOM, secret = '') {
@@ -243,8 +243,8 @@ function createJamController({
     stopDriftLoop();
     if (!joined || destroyed) return;
     driftTimer = setInterval(() => {
-      if (!destroyed && joined && connected) {
-        syncLocalPlayback(false);
+      if (!destroyed && joined && connected && room && room.isPlaying && room.currentTrack) {
+        syncLocalPlayback(false, { fetchFresh: true });
       }
     }, DRIFT_CHECK_INTERVAL_MS);
   }
@@ -277,7 +277,7 @@ function createJamController({
     }
   }
 
-  async function syncLocalPlayback(force = false) {
+  async function syncLocalPlayback(force = false, { fetchFresh = false } = {}) {
     if (!joined || !room || !spotifyController || destroyed) return;
     if (Date.now() < seedingUntilMs && !room.currentTrack) return;
     if (syncInFlight) {
@@ -290,11 +290,20 @@ function createJamController({
     if (!spotifyState || !spotifyState.connected) return;
     if (spotifyState.error && /429|rate limit/i.test(spotifyState.error)) return;
 
+    let localPlayback = spotifyState.playback;
+    if (fetchFresh && typeof spotifyController.getPlaybackOnce === 'function') {
+      try {
+        localPlayback = await spotifyController.getPlaybackOnce();
+      } catch {
+        // Keep last known playback snapshot
+      }
+    }
+
     const action = computeSyncAction({
       room,
       clockOffsetMs,
       nowMs: Date.now(),
-      localPlayback: spotifyState.playback,
+      localPlayback,
     });
 
     if (action.type === 'none') return;
@@ -505,19 +514,7 @@ function createJamController({
     return getState();
   }
 
-  function join() {
-    joined = true;
-    error = '';
-    resolveNameFromSpotify();
-    sendRaw({ type: 'set-joined', name: getEffectiveName(), joined: true });
-
-    const spotifyState =
-      spotifyController && typeof spotifyController.getState === 'function'
-        ? spotifyController.getState()
-        : null;
-    const localPlayback =
-      spotifyState && spotifyState.connected ? spotifyState.playback : null;
-
+  function finalizeJoinWithPlayback(localPlayback) {
     const seedTrack = buildTrackFromPlayback(localPlayback);
     const positionMs = Math.max(
       0,
@@ -548,6 +545,44 @@ function createJamController({
     emitState();
     syncLocalPlayback(true);
     return getState();
+  }
+
+  function join() {
+    joined = true;
+    error = '';
+    resolveNameFromSpotify();
+    sendRaw({ type: 'set-joined', name: getEffectiveName(), joined: true });
+
+    const spotifyState =
+      spotifyController && typeof spotifyController.getState === 'function'
+        ? spotifyController.getState()
+        : null;
+
+    if (
+      spotifyState &&
+      spotifyState.connected &&
+      typeof spotifyController.getPlaybackOnce === 'function'
+    ) {
+      spotifyController
+        .getPlaybackOnce()
+        .then((fresh) => {
+          if (!destroyed && joined) {
+            finalizeJoinWithPlayback(fresh);
+          }
+        })
+        .catch(() => {
+          if (!destroyed && joined) {
+            finalizeJoinWithPlayback(spotifyState.playback);
+          }
+        });
+      startDriftLoop();
+      emitState();
+      return getState();
+    }
+
+    const localPlayback =
+      spotifyState && spotifyState.connected ? spotifyState.playback : null;
+    return finalizeJoinWithPlayback(localPlayback);
   }
 
   function leave() {
