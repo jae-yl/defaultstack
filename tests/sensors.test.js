@@ -10,7 +10,12 @@ const {
   parseNvidiaSmiCsv,
   parseWindowsNativePayload,
   getTemperatures,
+  stopSensors,
 } = require('../electron/sensors');
+
+test.after(() => {
+  stopSensors();
+});
 
 test('parseSensorsJson normalizes k10temp, amdgpu, nvme, spd5118, and mt7925_phy0', () => {
   const mock = {
@@ -143,13 +148,20 @@ function listLinuxHwmonNames() {
 }
 
 test('getTemperatures returns valid unified schema and live readings on Linux hwmon', async () => {
-  const result = await getTemperatures();
+  let result;
+  try {
+    result = await getTemperatures();
+  } finally {
+    stopSensors();
+  }
   assert.equal(typeof result, 'object');
   assert.equal(typeof result.updatedAt, 'number');
   assert.ok(Array.isArray(result.drives));
   assert.ok(Array.isArray(result.extras));
   assert.ok(
-    ['sensors', 'hwmon', 'systeminformation', 'lhm', 'unavailable'].includes(result.source)
+    ['sensors', 'hwmon', 'systeminformation', 'lhm', 'lhm-wmi', 'win-native', 'unavailable'].includes(
+      result.source
+    )
   );
   assert.ok(
     result.cpuTemp === null ||

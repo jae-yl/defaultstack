@@ -842,6 +842,22 @@ while ($true) {
 }
 `;
 
+let winExitHookRegistered = false;
+
+function refWinWorker(child) {
+  if (!child) return;
+  if (typeof child.ref === 'function') child.ref();
+  if (child.stdin && typeof child.stdin.ref === 'function') child.stdin.ref();
+  if (child.stdout && typeof child.stdout.ref === 'function') child.stdout.ref();
+}
+
+function unrefWinWorker(child) {
+  if (!child) return;
+  if (typeof child.unref === 'function') child.unref();
+  if (child.stdin && typeof child.stdin.unref === 'function') child.stdin.unref();
+  if (child.stdout && typeof child.stdout.unref === 'function') child.stdout.unref();
+}
+
 function settleWinWorkerPending(err, value = null) {
   if (!winWorkerPending) return;
   const pending = winWorkerPending;
@@ -849,6 +865,7 @@ function settleWinWorkerPending(err, value = null) {
   if (pending.timer) {
     clearTimeout(pending.timer);
   }
+  unrefWinWorker(winWorker);
   if (err) {
     pending.reject(err);
   } else {
@@ -916,6 +933,11 @@ function ensureWinSensorWorker() {
   };
   child.on('exit', handleExit);
   child.on('error', handleExit);
+  unrefWinWorker(child);
+  if (!winExitHookRegistered) {
+    winExitHookRegistered = true;
+    process.once('exit', stopSensors);
+  }
 
   return child;
 }
@@ -944,6 +966,7 @@ function readWindowsNativeSensors() {
       reject: () => resolve(null),
     };
     try {
+      refWinWorker(child);
       child.stdin.write('POLL\n');
     } catch {
       settleWinWorkerPending(null, null);
