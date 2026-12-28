@@ -19,6 +19,8 @@ const {
   isDiscordOrigin,
   isSpotifyOrigin,
   shouldGrantDiscordPermission,
+  supportsSystemAudioCapture,
+  buildDisplayMediaStreams,
 } = require('../electron/settings');
 
 const primaryLandscape = {
@@ -266,6 +268,100 @@ test('shouldGrantDiscordPermission handles Electron 45 securityOrigin and empty 
       allowedPermissions: allowed,
     }),
     false
+  );
+
+  // Grant display-capture with omitted origin metadata on dedicated discordSession
+  const allowedWithDisplay = new Set([...allowed, 'display-capture']);
+  assert.equal(
+    shouldGrantDiscordPermission({
+      permission: 'display-capture',
+      requestingOrigin: '',
+      webContentsUrl: '',
+      details: {},
+      allowedPermissions: allowedWithDisplay,
+    }),
+    true
+  );
+});
+
+test('supportsSystemAudioCapture and buildDisplayMediaStreams handle Windows, Linux X11, and Wayland', () => {
+  assert.equal(supportsSystemAudioCapture('win32'), true);
+  assert.equal(supportsSystemAudioCapture('linux'), true);
+
+  const mockSource = { id: 'screen:1:0', name: 'Display 1' };
+
+  // Wayland with audio requested vs not requested
+  assert.deepEqual(
+    buildDisplayMediaStreams({
+      platform: 'linux',
+      isWayland: true,
+      audioRequested: true,
+    }),
+    { video: { id: 'screen:0:0', name: 'Entire Screen' }, audio: 'loopback' }
+  );
+  assert.deepEqual(
+    buildDisplayMediaStreams({
+      platform: 'linux',
+      isWayland: true,
+      audioRequested: false,
+    }),
+    { video: { id: 'screen:0:0', name: 'Entire Screen' } }
+  );
+
+  // Linux X11 with shareAudio true vs false
+  assert.deepEqual(
+    buildDisplayMediaStreams({
+      platform: 'linux',
+      isWayland: false,
+      selectedSource: mockSource,
+      shareAudio: true,
+      audioRequested: true,
+    }),
+    { video: mockSource, audio: 'loopback' }
+  );
+  assert.deepEqual(
+    buildDisplayMediaStreams({
+      platform: 'linux',
+      isWayland: false,
+      selectedSource: mockSource,
+      shareAudio: false,
+      audioRequested: true,
+    }),
+    { video: mockSource }
+  );
+
+  // Windows with shareAudio true vs false
+  assert.deepEqual(
+    buildDisplayMediaStreams({
+      platform: 'win32',
+      isWayland: false,
+      selectedSource: mockSource,
+      shareAudio: true,
+      audioRequested: true,
+    }),
+    { video: mockSource, audio: 'loopback' }
+  );
+  assert.deepEqual(
+    buildDisplayMediaStreams({
+      platform: 'win32',
+      isWayland: false,
+      selectedSource: mockSource,
+      shareAudio: false,
+      audioRequested: true,
+    }),
+    { video: mockSource }
+  );
+
+  // Missing selectedSource outside Wayland returns empty object
+  assert.deepEqual(
+    buildDisplayMediaStreams({
+      platform: 'win32',
+      isWayland: false,
+      selectedSource: null,
+      shareAudio: true,
+      audioRequested: true,
+    }),
+    {}
   );
 });
 

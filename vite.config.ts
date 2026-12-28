@@ -108,6 +108,48 @@ export default defineConfig({
           },
         },
       },
+      {
+        entry: 'electron/spotify-web-helpers.js',
+        onstart() {},
+        vite: {
+          build: {
+            outDir: 'dist-electron',
+            rollupOptions: {
+              output: {
+                format: 'cjs',
+              },
+            },
+          },
+        },
+      },
+      {
+        entry: 'electron/spotify-web-preload.js',
+        onstart() {},
+        vite: {
+          build: {
+            outDir: 'dist-electron',
+            rollupOptions: {
+              output: {
+                format: 'cjs',
+              },
+            },
+          },
+        },
+      },
+      {
+        entry: 'electron/discord-web-preload.js',
+        onstart() {},
+        vite: {
+          build: {
+            outDir: 'dist-electron',
+            rollupOptions: {
+              output: {
+                format: 'cjs',
+              },
+            },
+          },
+        },
+      },
     ]),
   ],
 });

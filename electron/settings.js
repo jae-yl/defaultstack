@@ -251,7 +251,37 @@ const CORE_MEDIA_PERMISSIONS = new Set([
   'audioCapture',
   'speaker-selection',
   'mediaKeySystem',
+  'display-capture',
 ]);
+
+function supportsSystemAudioCapture(platform = process.platform) {
+  return platform === 'win32' || platform === 'linux';
+}
+
+function buildDisplayMediaStreams({
+  platform = process.platform,
+  isWayland = false,
+  selectedSource = null,
+  shareAudio = true,
+  audioRequested = false,
+} = {}) {
+  const canLoopback = Boolean(audioRequested) && supportsSystemAudioCapture(platform);
+  if (isWayland) {
+    const streams = { video: { id: 'screen:0:0', name: 'Entire Screen' } };
+    if (canLoopback) {
+      streams.audio = 'loopback';
+    }
+    return streams;
+  }
+  if (!selectedSource) {
+    return {};
+  }
+  const streams = { video: selectedSource };
+  if (shareAudio && canLoopback) {
+    streams.audio = 'loopback';
+  }
+  return streams;
+}
 
 function isDiscordOrigin(originOrUrl) {
   if (typeof originOrUrl !== 'string' || !originOrUrl.trim()) return false;
@@ -343,4 +373,6 @@ module.exports = {
   isDiscordOrigin,
   isSpotifyOrigin,
   shouldGrantDiscordPermission,
+  supportsSystemAudioCapture,
+  buildDisplayMediaStreams,
 };

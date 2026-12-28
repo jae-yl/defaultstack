@@ -7,6 +7,7 @@ const {
   app,
   BaseWindow,
   BrowserWindow,
+  Menu,
   WebContentsView,
   components,
   desktopCapturer,
@@ -16,8 +17,12 @@ const {
   shell,
 } = require('electron');
 const { getTemperatures, stopSensors } = require('./sensors');
-const { createSpotifyController } = require('./spotify');
+const { createSpotifyController, extractSpotifyTrackId } = require('./spotify');
 const { createJamController } = require('./jam');
+const {
+  normalizeWebTrack,
+  hasCompleteTrackMetadata,
+} = require('./spotify-web-helpers');
 const {
   DEFAULT_PANEL_RATIOS,
   loadSettings,
@@ -29,6 +34,8 @@ const {
   isDiscordOrigin,
   isSpotifyOrigin,
   shouldGrantDiscordPermission,
+  supportsSystemAudioCapture,
+  buildDisplayMediaStreams,
 } = require('./settings');
 
 const TEMPS_POLL_MS = 1000;
@@ -181,6 +188,7 @@ let spotifyView = null;
 let spotifyWebView = null;
 let spotifySession = null;
 let spotifyFlushTimer = null;
+let lastSpotifyWebContextTrack = null;
 let activeSpotifyTab = 'spotify';
 let spotifyZoomFactor = DEFAULT_SPOTIFY_ZOOM;
 let tempsView = null;
@@ -926,7 +934,21 @@ function configureDiscordSession() {
           if (isWayland) {
             // Route Wayland display capture directly through Chromium's PipeWire /
             // XDG Desktop Portal picker instead of XWayland's black-screen X11 capture.
-            done({ video: { id: 'screen:0:0', name: 'Entire Screen' } });
+            const waylandStreams = buildDisplayMediaStreams({
+              platform: process.platform,
+              isWayland: true,
+              audioRequested: Boolean(request && request.audioRequested),
+            });
+            if (DEBUG_DISCORD) {
+              console.log('[discord:display-media]', {
+                platform: process.platform,
+                isWayland: true,
+                videoRequested: Boolean(request && request.videoRequested),
+                audioRequested: Boolean(request && request.audioRequested),
+                hasAudio: Boolean(waylandStreams.audio),
+              });
+            }
+            done(waylandStreams);
             return;
           }
 
@@ -956,14 +978,22 @@ function configureDiscordSession() {
             done({});
             return;
           }
-          const streams = { video: selected };
-          if (
-            process.platform === 'win32' &&
-            choice.shareAudio &&
-            request &&
-            request.audioRequested
-          ) {
-            streams.audio = 'loopback';
+          const streams = buildDisplayMediaStreams({
+            platform: process.platform,
+            isWayland: false,
+            selectedSource: selected,
+            shareAudio: Boolean(choice.shareAudio),
+            audioRequested: Boolean(request && request.audioRequested),
+          });
+          if (DEBUG_DISCORD) {
+            console.log('[discord:display-media]', {
+              platform: process.platform,
+              isWayland: false,
+              videoRequested: Boolean(request && request.videoRequested),
+              audioRequested: Boolean(request && request.audioRequested),
+              shareAudio: Boolean(choice.shareAudio),
+              hasAudio: Boolean(streams.audio),
+            });
           }
           done(streams);
         } catch (err) {
@@ -1070,6 +1100,80 @@ function sendToView(view, channel, payload) {
   view.webContents.send(channel, payload);
 }
 
+function isFromSpotifyWebView(event) {
+  return Boolean(
+    event &&
+      spotifyWebView &&
+      spotifyWebView.webContents &&
+      !spotifyWebView.webContents.isDestroyed() &&
+      event.sender === spotifyWebView.webContents
+  );
+}
+
+function getSpotifyWebJamStatus() {
+  const jamState = jamController ? jamController.getState() : null;
+  return {
+    joined: Boolean(jamState && jamState.joined),
+    connected: Boolean(jamState && jamState.connected),
+  };
+}
+
+function pushJamStatusToSpotifyWeb() {
+  sendToView(spotifyWebView, 'spotify-web:jam-status', getSpotifyWebJamStatus());
+}
+
+async function resolveAndSendWebJamAction(actionName, rawTrack) {
+  if (actionName !== 'queue-add' && actionName !== 'play-now') {
+    return { ok: false, error: 'Unsupported Jam action.' };
+  }
+  if (!jamController) {
+    return { ok: false, error: 'Jam controller unavailable.' };
+  }
+  const jamState = jamController.getState();
+  if (!jamState || !jamState.joined) {
+    return { ok: false, error: 'Join the Jam first.' };
+  }
+
+  let track = normalizeWebTrack(rawTrack);
+  if (!track) {
+    return { ok: false, error: 'Could not identify Spotify track.' };
+  }
+
+  if (
+    !hasCompleteTrackMetadata(track) &&
+    spotifyController &&
+    typeof spotifyController.getTrackById === 'function'
+  ) {
+    const spState = spotifyController.getState ? spotifyController.getState() : null;
+    if (spState && spState.connected) {
+      try {
+        const res = await spotifyController.getTrackById(track.id);
+        if (res && res.track) {
+          const merged = normalizeWebTrack({
+            id: res.track.id || track.id,
+            uri: res.track.uri || track.uri,
+            name: res.track.name || track.name,
+            artists: res.track.artists || track.artists,
+            albumName: res.track.albumName || track.albumName,
+            albumArt: res.track.albumArt || track.albumArt,
+            durationMs:
+              res.track.durationMs > 0 ? res.track.durationMs : track.durationMs,
+          });
+          if (merged) track = merged;
+        }
+      } catch {
+        // Keep DOM metadata fallback
+      }
+    }
+  }
+
+  const nextState = jamController.action(actionName, { track });
+  if (nextState && nextState.error) {
+    return { ok: false, error: nextState.error };
+  }
+  return { ok: true, track };
+}
+
 async function pollTempsOnce() {
   if (isPollingTemps || isQuitting) return;
   isPollingTemps = true;
@@ -1160,13 +1264,13 @@ function registerIpcHandlers() {
       return {
         sources: [],
         audioRequested: false,
-        supportsSystemAudio: process.platform === 'win32',
+        supportsSystemAudio: supportsSystemAudioCapture(process.platform),
       };
     }
     return {
       sources: screenPickerState.serializedSources,
       audioRequested: screenPickerState.audioRequested,
-      supportsSystemAudio: process.platform === 'win32',
+      supportsSystemAudio: supportsSystemAudioCapture(process.platform),
     };
   });
 
@@ -1309,6 +1413,26 @@ function registerIpcHandlers() {
   ipcMain.handle('jam:action', (_event, action, payload) => {
     return jamController ? jamController.action(action, payload) : null;
   });
+
+  ipcMain.handle('spotify-web:get-jam-status', (event) => {
+    if (!isFromSpotifyWebView(event)) {
+      return { joined: false, connected: false };
+    }
+    return getSpotifyWebJamStatus();
+  });
+
+  ipcMain.on('spotify-web:context-track', (event, rawTrack) => {
+    if (!isFromSpotifyWebView(event)) return;
+    const track = normalizeWebTrack(rawTrack);
+    lastSpotifyWebContextTrack = track ? { track, at: Date.now() } : null;
+  });
+
+  ipcMain.handle('spotify-web:jam-action', async (event, payload) => {
+    if (!isFromSpotifyWebView(event)) {
+      return { ok: false, error: 'Unauthorized sender.' };
+    }
+    return resolveAndSendWebJamAction(payload && payload.action, payload && payload.track);
+  });
 }
 
 function createWindow() {
@@ -1334,6 +1458,7 @@ function createWindow() {
 
   discordView = new WebContentsView({
     webPreferences: {
+      preload: path.join(__dirname, 'discord-web-preload.js'),
       session: ses,
       contextIsolation: true,
       nodeIntegration: false,
@@ -1406,6 +1531,7 @@ function createWindow() {
   const spotifySes = configureSpotifySession();
   spotifyWebView = new WebContentsView({
     webPreferences: {
+      preload: path.join(__dirname, 'spotify-web-preload.js'),
       session: spotifySes,
       contextIsolation: true,
       nodeIntegration: false,
@@ -1416,6 +1542,64 @@ function createWindow() {
   });
   spotifyWebView.webContents.setUserAgent(spotifySes.getUserAgent());
   spotifyWebView.webContents.setAudioMuted(false);
+  spotifyWebView.webContents.on('context-menu', (_event, params) => {
+    const linkTrackId = extractSpotifyTrackId(params && params.linkURL);
+    const freshContext =
+      lastSpotifyWebContextTrack && Date.now() - lastSpotifyWebContextTrack.at < 3000
+        ? lastSpotifyWebContextTrack.track
+        : null;
+    const targetTrack =
+      freshContext && (!linkTrackId || freshContext.id === linkTrackId)
+        ? freshContext
+        : linkTrackId
+          ? normalizeWebTrack({ id: linkTrackId, uri: `spotify:track:${linkTrackId}` })
+          : null;
+    if (!targetTrack) return;
+
+    const status = getSpotifyWebJamStatus();
+    const wc =
+      spotifyWebView && spotifyWebView.webContents && !spotifyWebView.webContents.isDestroyed()
+        ? spotifyWebView.webContents
+        : null;
+    const template = [];
+    if (status.joined) {
+      template.push(
+        {
+          label: 'Add to Jam Queue',
+          click: () => {
+            resolveAndSendWebJamAction('queue-add', targetTrack);
+          },
+        },
+        {
+          label: 'Play Now in Jam',
+          click: () => {
+            resolveAndSendWebJamAction('play-now', targetTrack);
+          },
+        },
+        { type: 'separator' }
+      );
+    }
+    if (wc) {
+      template.push(
+        {
+          label: 'Back',
+          enabled: wc.canGoBack(),
+          click: () => {
+            if (!wc.isDestroyed() && wc.canGoBack()) wc.goBack();
+          },
+        },
+        {
+          label: 'Reload',
+          click: () => {
+            if (!wc.isDestroyed()) wc.reload();
+          },
+        }
+      );
+    }
+    if (template.length > 0 && mainWindow && !mainWindow.isDestroyed()) {
+      Menu.buildFromTemplate(template).popup({ window: mainWindow });
+    }
+  });
   spotifyWebView.webContents.on('before-input-event', (_event, input) => {
     if (input.type !== 'keyDown') return;
     const isToggleDevTools =
@@ -1447,9 +1631,13 @@ function createWindow() {
   spotifyWebView.webContents.on('dom-ready', applySpotifyZoom);
   spotifyWebView.webContents.on('did-finish-load', () => {
     applySpotifyZoom();
+    pushJamStatusToSpotifyWeb();
     scheduleFlushSpotifySession();
   });
-  spotifyWebView.webContents.on('did-navigate-in-page', scheduleFlushSpotifySession);
+  spotifyWebView.webContents.on('did-navigate-in-page', () => {
+    pushJamStatusToSpotifyWeb();
+    scheduleFlushSpotifySession();
+  });
 
   tempsView = new WebContentsView({
     webPreferences: {
@@ -1598,6 +1786,7 @@ app.whenReady().then(async () => {
     },
     onStateChange(state) {
       sendToView(spotifyView, 'jam:state-update', state);
+      pushJamStatusToSpotifyWeb();
     },
   });
   jamController.init();

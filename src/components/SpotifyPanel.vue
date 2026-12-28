@@ -283,7 +283,11 @@ async function addCurrentlyPlayingToJam() {
   try {
     const pb = await api.getCurrentTrack();
     if (!pb || (!pb.trackUri && !pb.trackId)) {
-      addFeedback.value = 'Nothing is playing in Spotify right now.';
+      const msg = 'Nothing is playing in Spotify right now.';
+      addFeedback.value = msg;
+      setTimeout(() => {
+        if (addFeedback.value === msg) addFeedback.value = '';
+      }, 2500);
       return;
     }
     const uri =
@@ -298,7 +302,11 @@ async function addCurrentlyPlayingToJam() {
       durationMs: pb.durationMs,
     });
     if (!track) {
-      addFeedback.value = 'Could not read current track.';
+      const msg = 'Could not read current track.';
+      addFeedback.value = msg;
+      setTimeout(() => {
+        if (addFeedback.value === msg) addFeedback.value = '';
+      }, 2500);
       return;
     }
     await addToJamQueue(track);
@@ -501,6 +509,27 @@ onUnmounted(() => {
 
       <div class="bar-right">
         <template v-if="activeTab === 'spotify'">
+          <button
+            v-if="jamState.joined"
+            class="quick-jam-btn"
+            :class="{
+              added: addFeedback.startsWith('Added '),
+              error: addFeedback && !addFeedback.startsWith('Added '),
+            }"
+            :disabled="addingCurrent"
+            :title="addFeedback || 'Add currently playing Spotify song to Jam queue'"
+            @click="addCurrentlyPlayingToJam"
+          >
+            {{
+              addingCurrent
+                ? '…'
+                : addFeedback.startsWith('Added ')
+                  ? '✓ Added'
+                  : addFeedback
+                    ? 'Nothing playing'
+                    : '+ Jam'
+            }}
+          </button>
           <button class="icon-chip" title="Back" @click="webAction('back')">←</button>
           <button class="icon-chip" title="Reload Spotify" @click="webAction('reload')">↻</button>
           <div class="zoom-group" title="Adjust Spotify zoom">
@@ -1062,6 +1091,43 @@ onUnmounted(() => {
 .jam-members {
   font-size: 9px;
   color: var(--text-dim);
+}
+
+.quick-jam-btn {
+  border: 1px solid rgba(29, 185, 84, 0.55);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 10px;
+  font-weight: 700;
+  background: rgba(29, 185, 84, 0.16);
+  color: #86efac;
+  cursor: pointer;
+  white-space: nowrap;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.quick-jam-btn:hover:not(:disabled) {
+  background: rgba(29, 185, 84, 0.28);
+  color: #e6fff0;
+}
+
+.quick-jam-btn.added {
+  background: var(--spotify);
+  border-color: var(--spotify);
+  color: #07140b;
+}
+
+.quick-jam-btn.error {
+  border-color: rgba(248, 113, 113, 0.55);
+  background: rgba(248, 113, 113, 0.14);
+  color: #fecaca;
+}
+
+.quick-jam-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .join-btn {

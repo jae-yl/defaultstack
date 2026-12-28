@@ -517,9 +517,11 @@ function createSpotifyController({ onStateChange, loadVolume, saveVolume } = {})
   let playback = null;
   let devices = [];
   let builtInDeviceId = '';
+  let lastTargetDeviceId = '';
   let profileCache = null;
   let playlistsCache = null;
   const playlistTracksCache = new Map();
+  const trackCache = new Map();
   let likedTrackCache = { trackId: '', isLiked: false };
   let userQueuedEntries = [];
   let rateLimitedUntil = 0;
@@ -600,7 +602,7 @@ function createSpotifyController({ onStateChange, loadVolume, saveVolume } = {})
     if (playback && playback.deviceId) return '';
     const targetId = pickTargetDeviceId({
       forcedDeviceId: '',
-      activeDeviceId: '',
+      activeDeviceId: lastTargetDeviceId,
       builtInDeviceId,
       devices,
     });
@@ -1146,9 +1148,11 @@ function createSpotifyController({ onStateChange, loadVolume, saveVolume } = {})
     playback = null;
     devices = [];
     builtInDeviceId = '';
+    lastTargetDeviceId = '';
     profileCache = null;
     playlistsCache = null;
     playlistTracksCache.clear();
+    trackCache.clear();
     likedTrackCache = { trackId: '', isLiked: false };
     userQueuedEntries = [];
     rateLimitedUntil = 0;
@@ -1242,10 +1246,14 @@ function createSpotifyController({ onStateChange, loadVolume, saveVolume } = {})
     }
     const id = extractSpotifyTrackId(trackId) || String(trackId || '').trim();
     if (!id) return { track: null, error: 'Invalid Spotify track link or ID.' };
+    if (trackCache.has(id)) {
+      return { track: trackCache.get(id), error: '' };
+    }
     try {
       const data = await spotifyRequest(`/tracks/${encodeURIComponent(id)}`);
       const track = mapTrackItem(data);
       if (!track) return { track: null, error: 'Track not found.' };
+      trackCache.set(id, track);
       return { track, error: '' };
     } catch (err) {
       return {
@@ -1359,7 +1367,10 @@ function createSpotifyController({ onStateChange, loadVolume, saveVolume } = {})
         );
         break;
       case 'pause':
-        await spotifyRequest('/me/player/pause', { method: 'PUT' });
+        await spotifyRequest(
+          `/me/player/pause${resolveTargetDeviceQuery('?', forcedDeviceId)}`,
+          { method: 'PUT' }
+        );
         break;
       case 'toggle':
         if (playback && playback.isPlaying) {
@@ -1557,6 +1568,7 @@ function createSpotifyController({ onStateChange, loadVolume, saveVolume } = {})
     }
 
     let commandError = '';
+    let resolvedDeviceId = '';
     try {
       await executePlaybackCommand(action, payload);
       noActiveDevice = false;
@@ -1564,14 +1576,17 @@ function createSpotifyController({ onStateChange, loadVolume, saveVolume } = {})
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (/404|NO_ACTIVE_DEVICE|No active device/i.test(msg)) {
+        lastTargetDeviceId = '';
         let fallbackDeviceId = builtInDeviceId;
         if (!fallbackDeviceId) {
-          await refreshDevices();
+          await refreshDevices({ force: true });
           fallbackDeviceId = pickTargetDeviceId({ devices });
         }
         if (fallbackDeviceId) {
           try {
             await executePlaybackCommand(action, payload, fallbackDeviceId);
+            lastTargetDeviceId = fallbackDeviceId;
+            resolvedDeviceId = fallbackDeviceId;
             noActiveDevice = false;
             error = '';
           } catch (retryErr) {
@@ -1607,13 +1622,22 @@ function createSpotifyController({ onStateChange, loadVolume, saveVolume } = {})
     // after every Jam command.
     if (!commandError) {
       if (action === 'pause' && playback) {
-        playback = { ...playback, isPlaying: false };
+        playback = {
+          ...playback,
+          isPlaying: false,
+          deviceId: playback.deviceId || resolvedDeviceId || lastTargetDeviceId,
+        };
       } else if (action === 'play' && playback) {
-        playback = { ...playback, isPlaying: true };
+        playback = {
+          ...playback,
+          isPlaying: true,
+          deviceId: playback.deviceId || resolvedDeviceId || lastTargetDeviceId,
+        };
       } else if (action === 'seek' && playback && Number.isFinite(Number(payload && payload.positionMs))) {
         playback = {
           ...playback,
           progressMs: Math.max(0, Math.round(Number(payload.positionMs))),
+          deviceId: playback.deviceId || resolvedDeviceId || lastTargetDeviceId,
         };
       } else if (action === 'play-track') {
         const uri = Array.isArray(payload && payload.uris)
@@ -1637,6 +1661,8 @@ function createSpotifyController({ onStateChange, loadVolume, saveVolume } = {})
             }),
             isPlaying: true,
             trackUri: uri,
+            deviceId:
+              (playback && playback.deviceId) || resolvedDeviceId || lastTargetDeviceId,
             progressMs:
               typeof (payload && payload.positionMs) === 'number' &&
               Number.isFinite(payload.positionMs)
